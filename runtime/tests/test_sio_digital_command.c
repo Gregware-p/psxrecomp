@@ -126,7 +126,46 @@ static void test_host_history(void) {
     expect("analog has no digital snapshot",0,sio_get_resolved_digital_pad(0,&b));
 }
 
+#if PSX_MAX_PLAYERS >= 8
+/* A game polling both taps with REQ held must keep seeing all eight pads.
+ * Clearing REQ returns the next reply to slot A on that port. */
+static void test_repeated_dual_tap_polls(void) {
+    sio_init();
+    sio_set_multitap(1);
+    for (unsigned i = 0; i < 8; ++i) {
+        sio_connect_pad(i);
+        sio_set_pad_type(i, SIO_PAD_DIGITAL, 0x80, 0x80, 0x80, 0x80);
+        sio_set_pad_state_slot(i, 0xFF00u | (0x80u + i));
+    }
+    for (unsigned poll = 0; poll < 4; ++poll) {
+        for (unsigned port = 0; port < 2; ++port) {
+            const int bulk = poll == 1 || poll == 2;
+            sio_write(CTRL, 0);
+            expect("dual tap address", 0xFF, transfer(port, 0x01));
+            expect("dual tap ID", bulk ? 0x80 : 0x41, transfer(port, 0x42));
+            expect("dual tap marker", 0x5A, transfer(port, poll < 2));
+            if (bulk) {
+                for (unsigned slot = 0; slot < 4; ++slot) {
+                    expect("pad ID", 0x41, transfer(port, 0));
+                    expect("pad marker", 0x5A, transfer(port, 0));
+                    expect("pad buttons", 0x80 + 4 * port + slot, transfer(port, 0));
+                    for (int i = 0; i < 5; ++i) transfer(port, 0);
+                }
+            } else {
+                expect("slot A buttons", 0x80 + 4 * port, transfer(port, 0));
+                transfer(port, 0);
+            }
+            expect("end of tap reply", 0, irq);
+        }
+    }
+    sio_set_multitap(0);
+}
+#endif
+
 int main(void) {
+#if PSX_MAX_PLAYERS >= 8
+    test_repeated_dual_tap_polls();
+#endif
     test_host_history();
     for (unsigned slot = 0; slot < 2; ++slot) {
         for (unsigned cmd = 0; cmd < 256; ++cmd) {
