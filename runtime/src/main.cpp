@@ -19995,6 +19995,16 @@ static const PsxRuntimeMenuHost kRuntimeMenuHost = {
     nullptr, runtime_menu_setting_get, runtime_menu_setting_set, runtime_menu_setting_enabled,
 };
 
+#if defined(_WIN32) && defined(PSX_SDL3) && defined(PSX_WINDOWS_RAW_MULTITAP)
+/* Opt in per title. Raw Input can enumerate more than four Xbox pads.
+ * Keep each HID report independent of XInput's four user indices.
+ * Normal priority leaves explicit SDL environment overrides in control. */
+static void configure_windows_multitap_input() {
+    SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT_CORRELATE_XINPUT, "0");
+}
+#endif
+
 int main(int argc, char** argv) {
     psx_disc_warning_set("");
     g_main_argc = argc;
@@ -21766,6 +21776,9 @@ int main(int argc, char** argv) {
         (!std::getenv("PSX_NO_LAUNCHER") && !force_no_launcher && !skip_launcher_setting);
     if (want_launcher) {
         launcher_boot_timing_mark("host:before_sdl_init");
+#if defined(_WIN32) && defined(PSX_SDL3) && defined(PSX_WINDOWS_RAW_MULTITAP)
+        configure_windows_multitap_input();
+#endif
     /* Per-monitor DPI awareness, BEFORE any SDL_Init.
      *
      * Without it Windows virtualises everything this process sees: on a
@@ -23610,7 +23623,15 @@ session_reboot:
      * Xbox controller (injected by Steam Input / Remote Play) is enumerated
      * as a game controller rather than a raw HID device. */
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
+#if defined(_WIN32) && defined(PSX_SDL3) && defined(PSX_WINDOWS_RAW_MULTITAP)
+    /* Direct launch skips the launcher. Reapply after any SDL teardown. */
+    configure_windows_multitap_input();
+    std::fprintf(stdout, "psxrecomp: Windows multitap Raw Input=%d XInput correlation=%d\n",
+                 (int)SDL_GetHintBoolean(SDL_HINT_JOYSTICK_RAWINPUT, false),
+                 (int)SDL_GetHintBoolean(SDL_HINT_JOYSTICK_RAWINPUT_CORRELATE_XINPUT, true));
+#else
     SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
+#endif
     /* SDL3 aliases the SDL2-era PS5 rumble hint to enhanced reports. Enabling
      * it also preserves DualSense rumble on the explicit SDL2 fallback. */
     SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1",
