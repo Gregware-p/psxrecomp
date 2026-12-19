@@ -296,7 +296,10 @@ static void mtap_finish_42(void) {
     } else if (mtap_returned[p] == MTAP_NEXT_SLOT_A) {
         mtap_next_mode[p] = MTAP_NEXT_BULK;
     } else if (mtap_returned[p] == MTAP_NEXT_BULK) {
-        mtap_next_mode[p] = MTAP_NEXT_GARBAGE;
+        /* MMV3 compatibility experiment. Its pad loop samples the abort as
+         * a release. Keep delivering requested four-pad reports on both
+         * taps instead of alternating long replies and short aborts. */
+        mtap_next_mode[p] = sio_dual_multitap() ? MTAP_NEXT_BULK : MTAP_NEXT_GARBAGE;
     } else {
         mtap_next_mode[p] = MTAP_NEXT_BULK;
     }
