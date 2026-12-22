@@ -216,6 +216,11 @@ int psx_mod_game_started(void);
  * otherwise capacity must hold the entire file. Active sector mods apply. */
 int psx_mod_read_disc_file(const char* path, void* buffer, uint32_t capacity,
                            uint32_t* size);
+/* Read complete data sectors inside one mounted file, including effective
+ * mod patches. Absolute LBA, byte capacity a nonzero multiple of 2048.
+ * Emulation thread only. Discard the entire scratch buffer on failure. */
+int psx_mod_read_disc_file_span(const char* path, uint32_t lba,
+                                void* buffer, uint32_t bytes);
 /* 1-based roster index of the disc image the guest drive has mounted, or 0
  * for a single-image session. It changes when the player swaps discs; the
  * psx_mod_read_disc_file / psx_mod_disc_file_extent calls read that image. */
@@ -397,6 +402,27 @@ int32_t psx_mod_widescreen_view_x_margin(void);
  * Call after native camera update every frame; disable outside qualified scenes.
  * No guest camera, projection or packet coordinates are changed. */
 void psx_mod_set_widescreen_view_anchor(int enabled, int32_t shift);
+/* Tag a variable-size sprite by DMA packet address. Repeat at its authored
+ * horizontal period only in the side margins, preserving transparency. */
+void psx_mod_tag_widescreen_repeat_rect(uint32_t prim, int32_t period);
+/* Tag one complete, axis-aligned GT4 tile of a horizontal strip. The strip
+ * must end at the two tiles that cover the first and last display pixels. */
+void psx_mod_tag_widescreen_repeat_quad(uint32_t prim);
+/* Persistent native-wide view from the world available beyond the native
+ * view's left/right edge, in native pixels (negative = 0). The reveal leans
+ * toward the side with world; a room narrower than the wide frame is centred
+ * and the rest is black padding (0, 0 = everything outside the native columns
+ * black). Persists until replaced or disabled, so call once per guest frame.
+ * Outranks the shift anchor above. While enabled, the culling envelope is the
+ * constant doubled one and full-screen fades follow the view. Host-only: no
+ * guest, netplay-digest or savestate effect; inactive at 4:3; reset on plan
+ * activation. The getter returns enabled and the stored values. */
+void psx_mod_set_widescreen_view_reveal(int enabled, int32_t avail_left,
+                                        int32_t avail_right);
+/* Opt a bounded tile view into extending its outer sprite columns through
+ * unused side margins. Does not rescale the original picture or polygons. */
+void psx_mod_set_widescreen_edge_stretch(int enabled);
+int psx_mod_widescreen_view_reveal(int32_t *avail_left, int32_t *avail_right);
 /* Presentation-only side shutters over a native-wide present. open_q16 = 65536
  * shows the full wide frame, 0 covers everything outside the centred 4:3 area
  * with black, values between cover the outer part of each reveal band
@@ -539,6 +565,22 @@ uint32_t psx_mod_display_width(void);
 
 /* Height companion to psx_mod_display_width(); same conventions. */
 uint32_t psx_mod_display_height(void);
+
+/* Opt-in OpenGL native-wide scanout effect. Called on the emulation thread
+ * with the visible framebuffer's origin. Return zero for normal presentation.
+ * Samples the last complete drawable without feeding the result back.
+ * Gain, white mix and horizontal line wipe are fractions in [0,1], zoom >= 1.
+ * No effect on guest VRAM, native aspect, movies or other backends. */
+typedef struct PSXModWideTransition {
+    float gain, white, zoom, wipe;
+} PSXModWideTransition;
+typedef int (*PSXModWideTransitionProvider)(int x, int y, PSXModWideTransition *out);
+void psx_mod_set_wide_transition_provider(PSXModWideTransitionProvider provider);
+
+/* Mark each 15-bit, monochrome-modulated framebuffer strip in a full
+ * screen fade. On the OpenGL full-view mirror the strip at x=0 applies
+ * the gain once across the whole target. Guest rendering stays intact. */
+void psx_mod_tag_wide_fade_strip(uint32_t primitive);
 
 /* Opt-in presentation hold for a game that retains its previous framebuffer
  * while loading. The pure, cheap emulation-thread predicate returns HOLD
@@ -707,10 +749,17 @@ int psx_mod_append_cdda_tracks(const PSXModCDDATrack* tracks, uint32_t count,
  */
 int psx_mod_set_fixed_display_aspect(uint32_t numerator,
                                      uint32_t denominator);
+/* Session-only presentation crop for 240-line, 15-bit 4:3 gameplay.
+ * Removes the same number of scanlines at each edge before the final fit.
+ * Does not change the guest display registers or the rendering surface. */
+int psx_mod_set_43_vertical_trim(unsigned lines_per_edge);
+/* Same scanout crop across both base and expanded views, so switching
+ * widescreen changes only the horizontal extent of gameplay. */
+int psx_mod_set_vertical_trim(unsigned lines_per_edge);
 /*
  * Request resize-driven widescreen, capped at the supplied maximum aspect.
  * Pass (0, 0) for Fit to window with no upper aspect limit. Both modes retain
- * the native 4:3 minimum; a single zero is invalid.
+ * the selected base picture as the minimum. A single zero is invalid.
  * The current fixed aspect continues to shape the initial game window, so a
  * plugin may select that first with psx_mod_set_fixed_display_aspect().
  */

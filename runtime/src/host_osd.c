@@ -4,6 +4,9 @@
  * remains available for headless / launcher-less builds. */
 
 #include "host_osd.h"
+#ifdef PSX_SPEEDRUN
+#include "speedrun.h"
+#endif
 #include "host_osd_wrap.h"
 #include "psx_rewind.h"
 #include "psx_savestate_menu.h"
@@ -136,6 +139,7 @@ static int      s_img_dirty = 1;
 
 static char     s_status_msg[OSD_MSG_BYTES];
 static int      s_status_active;
+static char     s_run_label[OSD_MAX_CHARS];
 static int      s_status_dirty = 1;
 static char     s_diagnostic_msg[2][OSD_MAX_CHARS];
 static int      s_diagnostic_active;
@@ -405,6 +409,18 @@ void host_osd_push(const char *msg, int duration_ms) {
 #endif
 }
 
+void host_osd_set_run_label(const char *msg) {
+#if HOST_OSD_VISUAL
+    if (!msg) msg = "";
+    if (strcmp(s_run_label, msg) == 0) return;
+    snprintf(s_run_label, sizeof s_run_label, "%s", msg);
+    s_status_dirty = 1;
+    s_needs_clear = 1;
+#else
+    (void)msg;
+#endif
+}
+
 void host_osd_set_status(const char *msg) {
 #if !HOST_OSD_VISUAL
     (void)msg;
@@ -471,12 +487,15 @@ int host_volume_adjust(int delta) {
 }
 
 int host_osd_needs_present(void) {
+#ifdef PSX_SPEEDRUN
+    if (speedrun_badge_visible()) return 1;
+#endif
     if (psx_rewind_needs_present()) return 1;
     if (psx_savestate_menu_needs_present()) return 1;
 #if !HOST_OSD_VISUAL
     return 0;
 #else
-    if (msg_visible() || s_status_active || s_diagnostic_active || vol_visible()) return 1;
+    if (s_run_label[0] || msg_visible() || s_status_active || s_diagnostic_active || vol_visible()) return 1;
     return s_needs_clear;
 #endif
 }
@@ -489,7 +508,7 @@ int host_osd_image(const uint32_t **pixels, int *w, int *h) {
     return 0;
 #else
     const int show_msg = msg_visible();
-    if (!show_msg && !s_status_active && !s_diagnostic_active) {
+    if (!s_run_label[0] && !show_msg && !s_status_active && !s_diagnostic_active) {
         if (pixels) *pixels = NULL;
         if (w) *w = 0;
         if (h) *h = 0;
@@ -502,7 +521,11 @@ int host_osd_image(const uint32_t **pixels, int *w, int *h) {
             main[0] && s_diagnostic_msg[0][0]?"\n":"",s_diagnostic_msg[0],
             (main[0] || s_diagnostic_msg[0][0]) && s_diagnostic_msg[1][0]?"\n":"",
             s_diagnostic_msg[1]);
-        if (s_diagnostic_active) rasterize_diagnostic_text(text);
+        if (s_run_label[0]) {
+            char marked[sizeof text + OSD_MAX_CHARS + 1];
+            snprintf(marked, sizeof marked, "%s%s%s", s_run_label, text[0] ? "\n" : "", text);
+            rasterize_diagnostic_text(marked);
+        } else if (s_diagnostic_active) rasterize_diagnostic_text(text);
         else rasterize_text(main);
         s_status_dirty=s_diagnostic_dirty=0;
     }
@@ -558,6 +581,14 @@ void host_osd_draw_sdl(struct SDL_Renderer *renderer) {
         if (ui < 1) ui = 1;
         if (ui > 8) ui = 8;
         margin = 8 * ui;
+#ifdef PSX_SPEEDRUN
+        if (speedrun_badge_image(&px, &w, &h)) {
+            int rect[4];
+            speedrun_badge_rect(lw, lh, w, h, rect);
+            sdl_blit_argb(renderer, &s_sdl_tex, &s_sdl_tw, &s_sdl_th, px, w, h,
+                          rect[0], rect[1], rect[2], rect[3]);
+        }
+#endif
         if (host_osd_image(&px, &w, &h) && px)
             sdl_blit_argb(renderer, &s_sdl_tex, &s_sdl_tw, &s_sdl_th, px, w, h,
                           margin, margin, w * ui, h * ui);

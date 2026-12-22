@@ -99,7 +99,7 @@ OWNED_CMAKE = ('CMAKE_BUILD_TYPE', 'PSX_BUILD_MODE', 'PSX_EXECUTION_PROFILE',
 
 # Windows system DLLs a self-contained release executable may import.
 SYSTEM_DLLS = frozenset('''
-advapi32 bcrypt cfgmgr32 comdlg32 crypt32 d2d1 d3d11 d3d12 dbghelp dinput8 dwmapi
+advapi32 bcrypt bcryptprimitives cfgmgr32 comdlg32 crypt32 d2d1 d3d11 d3d12 dbghelp dinput8 dwmapi
 dwrite dxgi gdi32 hid imm32 iphlpapi kernel32 msvcrt ntdll ole32 oleaut32
 opengl32 rpcrt4 setupapi shell32 shlwapi ucrtbase user32 userenv uxtheme
 version winhttp winmm wintrust ws2_32
@@ -210,6 +210,7 @@ class Config:
     def __init__(self, path, root):
         self.path = Path(path)
         self.root = Path(root)
+        self.speedrun = False
         if not self.path.is_file():
             fail('release config not found: %s' % self.path)
         try:
@@ -234,6 +235,7 @@ class Config:
         if self.zip_folder:
             self._name(product, 'zip_folder')
         self.launcher_boxart = self._file(product, 'launcher_boxart')
+        self.generated_boxart = None
         self.backend_catalog = self._file(product, 'backend_catalog')
         self.backends = []
         backends = data.get('backend', [])
@@ -259,13 +261,20 @@ class Config:
 
         build = self._table(data, 'build')
         self.cmake_args = self._args(build, 'cmake_args')
-        if self.launcher_boxart is None:
+        self.compression = False
+        manifest = next((arg.split('=', 1)[1] for arg in self.cmake_args
+                         if arg.startswith('-DPSX_TITLE_MANIFEST=')), 'title.toml')
+        if (self.root / manifest).is_file():
             from title_project import load_title
-            manifest = next((arg.split('=', 1)[1] for arg in self.cmake_args
-                             if arg.startswith('-DPSX_TITLE_MANIFEST=')), 'title.toml')
-            if (self.root / manifest).is_file():
-                cover = load_title(self.root, manifest)['title'].get('cover')
-                if cover:
+            title = load_title(self.root, manifest)
+            self.compression = title['build'].get('compression', False)
+            if self.launcher_boxart is None:
+                cover = title['title'].get('cover')
+                if isinstance(cover, str) and cover.startswith('@BUILD@/'):
+                    # Title generators run during CMake configuration. The runtime
+                    # directory also depends on platform and retained-build options.
+                    self.generated_boxart = self._relpath(cover.removeprefix('@BUILD@/'))
+                elif cover:
                     self.launcher_boxart = self._file({'cover': cover}, 'cover')
         self.platform_cmake_args = {'linux': self._args(build, 'linux_cmake_args'),
                                     'windows': self._args(build, 'windows_cmake_args')}
@@ -446,6 +455,8 @@ class Config:
 def artifact_name(config, version, channel, plat):
     bare = version[1:] if version.startswith('v') else version
     suffix = '-playtest' if channel == 'playtest' else ''
+    if config.speedrun:
+        suffix += '-speedrun'
     return '%s-v%s%s-%s' % (config.name, bare, suffix, ARTIFACT_SUFFIX[plat])
 
 
@@ -918,9 +929,22 @@ def check_diagnostic_rings(ctx, cache):
     return built
 
 
+def expected_debug_tools(config, runtime_pgo, rings):
+    # runtime_hot_pgo explicitly disables developer tools in every phase.
+    # A title can still keep its independent player diagnostic rings.
+    if runtime_pgo.get('status') == 'selective-use':
+        if not config.selective_pgo:
+            fail('selective PGO was not enabled by the release recipe')
+        if config.preserve_diagnostic_rings and rings is not True:
+            fail('selective PGO player build lacks the declared diagnostic rings')
+        return False
+    return config.preserve_diagnostic_rings
+
+
 def configure_and_build(ctx):
     owned = {
         'CMAKE_BUILD_TYPE': 'Release',
+        'PSX_SPEEDRUN': 'ON' if ctx.config.speedrun else 'OFF',
         'PSX_BUILD_MODE': 'release',
         'PSX_EXECUTION_PROFILE': 'ENHANCED',
         'PSX_DEBUG_TOOLS': 'ON' if ctx.config.preserve_diagnostic_rings else 'OFF',
@@ -992,6 +1016,9 @@ def configure_and_build(ctx):
         run([ctx.tc.cmake, '--build', ctx.runtime_build, '--target', ctx.config.runtime_target,
              '-j', ctx.jobs], 'runtime build', env=ctx.tc.env)
     ctx.cache = cmake_cache(ctx.runtime_build)
+    rings = check_diagnostic_rings(ctx, ctx.cache)
+    if cmake_bool(ctx.cache['PSX_DEBUG_TOOLS']) != expected_debug_tools(ctx.config, ctx.runtime_pgo, rings):
+        fail('final developer tools setting does not match the release build policy')
 
 
 def locate_executable(ctx):
@@ -1246,6 +1273,10 @@ def stage_payload(ctx):
             fail('%s missing: the recomp-ui launcher assets were not staged by the build'
                  % (exe_dir / tree))
     shutil.copytree(exe_dir / 'assets', stage / 'assets')
+    if config.generated_boxart is not None:
+        config.launcher_boxart = ctx.runtime_build / config.generated_boxart
+        if not config.launcher_boxart.is_file():
+            fail('missing generated launcher boxart: %s' % config.launcher_boxart)
     if config.launcher_boxart is not None:
         staged = stage / 'assets/img/boxart.tga'
         if not staged.is_file() or sha256(staged) != sha256(config.launcher_boxart):
@@ -1292,7 +1323,7 @@ def stage_payload(ctx):
         if not source.is_dir():
             fail('build directory %s missing beside the executable' % rel)
         shutil.copytree(source, stage / rel)
-    if config.diagnostics and config.diagnostics['replay_helper']:
+    if config.diagnostics and config.diagnostics['replay_helper'] and not config.speedrun:
         helper = exe_dir / 'replay-diagnostics.py'
         if not helper.is_file():
             fail('diagnostics replay helper missing beside the executable (%s)' % helper)
@@ -1324,6 +1355,9 @@ def stage_payload(ctx):
     for notice_file in sorted((FRAMEWORK / 'runtime/licenses').iterdir()):
         if notice_file.is_file():
             copy(notice_file, licenses / notice_file.name)
+    if config.compression:
+        copy(FRAMEWORK / 'external/shared-cores/recomp-compression-core/LICENSE',
+             licenses / 'recomp-compression-core-LICENSE')
     copy(FRAMEWORK / 'LICENSE', licenses / 'psxrecomp-LICENSE')
     copy(FRAMEWORK / 'PERMISSIONS.md', licenses / 'psxrecomp-PERMISSIONS.md')
     if (FRAMEWORK / 'THIRD_PARTY_ATTRIBUTION.md').is_file():
@@ -1338,8 +1372,15 @@ def stage_payload(ctx):
             copy(notice_md, stage / 'assets' / sub / 'NOTICE.md')
 
     for source, rel in config.files:
+        if config.speedrun and str(rel).replace('\\', '/') in ('README.md', 'docs/DIAGNOSTICS.md', 'RELEASE_NOTES.md'):
+            continue
         copy(source, stage / rel)
     start_here = platform_start_here(ctx)
+    if config.speedrun:
+        guide = ctx.root / 'packaging/SPEEDRUN.md'
+        text = stamp_start_here(read_text(guide), ctx.version, guide)
+        start_here = text if ctx.platform == 'windows' else start_here + '\n' + text
+        (stage / 'SPEEDRUN.md').write_text(text, encoding='utf-8')
     (stage / 'START_HERE.txt').write_text(start_here, encoding='utf-8', newline='\n')
     run_hooks(ctx, 'post_stage', stage=str(stage))
 
@@ -1679,6 +1720,7 @@ def write_manifest(ctx, extra):
     manifest = dict(
         schema=1, product=ctx.config.name, display_name=ctx.config.display_name,
         version=ctx.version, channel=ctx.channel, public_release=ctx.channel == 'public',
+        speedrun=ctx.config.speedrun,
         platform=ctx.platform, game_id=ctx.game_id, executable=ctx.exe_name,
         source_commit=ctx.prov['source_commit'], source_dirty=ctx.prov['source_dirty'],
         dirty_paths=ctx.prov['dirty_paths'], framework_commit=ctx.prov['framework_commit'],
@@ -1723,7 +1765,9 @@ def diagnostics_audit(ctx, target):
     command = [sys.executable, TOOLS / 'ci/audit_playtest_diagnostics_package.py', target,
                '--game-id', diag['game_id'], '--diagnostics-id', diag['package_id'],
                '--mode', ctx.channel]
-    if not diag['replay_helper']:
+    if ctx.config.speedrun:
+        command.append('--speedrun')
+    if ctx.config.speedrun or not diag['replay_helper']:
         command.append('--no-replay-helper')
     if diag['allow_hd_textures']:
         command.append('--allow-hd-textures')
@@ -1878,12 +1922,18 @@ def verify_payload(payload, exe_path, config, channel, plat, version):
         fail('artifact has no RELEASE_MANIFEST.json')
     manifest = json.loads(read_text(manifest_path))
     problems = []
+    if bool(manifest.get('speedrun')) != config.speedrun:
+        problems.append('manifest speedrun edition does not match the requested edition')
+    if config.speedrun:
+        if not (payload / 'SPEEDRUN.md').is_file() or staged_mod_ids(payload) != [config.diagnostics['package_id']]:
+            problems.append('expected the speedrun guide and only the locked diagnostics catalog')
     if manifest.get('channel') != channel:
         problems.append('manifest channel %r != %s' % (manifest.get('channel'), channel))
     if manifest.get('version') != version:
         problems.append('manifest version %r != %s' % (manifest.get('version'), version))
-    if manifest.get('debug_tools') is not config.preserve_diagnostic_rings:
-        problems.append('manifest debug_tools does not match the recipe preserved-ring declaration')
+    if manifest.get('debug_tools') is not expected_debug_tools(
+            config, manifest.get('runtime_pgo', {}), manifest.get('diagnostic_rings')):
+        problems.append('manifest debug_tools does not match the release build policy')
     if manifest.get('diagnostic_rings') not in (None, config.preserve_diagnostic_rings):
         problems.append('manifest diagnostic_rings does not match the recipe preserved-ring declaration')
     if read_text(payload / 'psx_game_version.txt').strip() != version:
@@ -2022,6 +2072,8 @@ def run_in_wsl(args, ctx):
             '--platform', 'linux', '--root', to_wsl_path(ctx.root),
             '--config', to_wsl_path(ctx.config.path), '--jobs', str(ctx.jobs),
             '--out-dir', to_wsl_path(ctx.out_dir), '--sources-prepared']
+    if args.speedrun:
+        argv += ['--speedrun']
     if args.work_dir:
         argv += ['--work-dir', to_wsl_path(Path(args.work_dir))]
     if args.bios:
@@ -2050,6 +2102,9 @@ def make_context(args, plat):
     ctx.root = Path(args.root).resolve()
     ctx.config = Config(Path(args.config) if Path(args.config).is_absolute()
                         else ctx.root / args.config, ctx.root)
+    ctx.config.speedrun = args.speedrun
+    if args.speedrun and not (ctx.root / 'packaging/speedrun.cmake').is_file():
+        fail('this title does not declare a speedrun profile')
     ctx.channel = args.channel
     ctx.platform = plat
     ctx.version = ctx.config.version()
@@ -2168,13 +2223,14 @@ def stage_compiled_payload(ctx, args, *, shared_emitters=None):
             log('Reusing unchanged compiled source %s; packaging metadata %s'
                 % (ctx.prov['source_commit'], metadata['source_commit']))
         ctx.cache = cmake_cache(ctx.runtime_build)
+        rings = check_diagnostic_rings(ctx, ctx.cache)
+        debug_tools = expected_debug_tools(ctx.config, saved['runtime_pgo'], rings)
         for key, value in (('PSX_BUILD_MODE', 'release'), ('CMAKE_BUILD_TYPE', 'Release'),
                            ('PSX_EXECUTION_PROFILE', 'ENHANCED'),
                            ('PSX_RELEASE_CHANNEL', ctx.channel),
-                           ('PSX_DEBUG_TOOLS', 'ON' if ctx.config.preserve_diagnostic_rings else 'OFF')):
+                           ('PSX_DEBUG_TOOLS', 'ON' if debug_tools else 'OFF')):
             if ctx.cache.get(key) != value:
                 fail('retained release requires %s=%s' % (key, value))
-        check_diagnostic_rings(ctx, ctx.cache)
         if sha256(locate_executable(ctx)) != saved['executable_sha256']:
             fail('retained release executable changed since its build')
         ctx.runtime_pgo = saved['runtime_pgo']
@@ -2268,6 +2324,7 @@ def package_platform(ctx, args):
 def verify(args):
     root = Path(args.root).resolve()
     config = Config(Path(args.config) if Path(args.config).is_absolute() else root / args.config, root)
+    config.speedrun = args.speedrun
     objdump = None
     if os.name == 'nt':
         candidate = Path(args.toolchain_bin) / 'objdump.exe'
@@ -2304,6 +2361,7 @@ def parse_args(argv):
     def common(p):
         p.add_argument('--channel', required=True, choices=CHANNELS,
                        help='REQUIRED, no default: public or playtest')
+        p.add_argument('--speedrun', action='store_true', help='Build the locked input-recording edition')
         p.add_argument('--config', default='packaging/release.toml',
                        help='title release config, relative to --root')
         p.add_argument('--root', default='.', help='title repository root (default: cwd)')

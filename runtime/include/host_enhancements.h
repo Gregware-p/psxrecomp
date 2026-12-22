@@ -6,12 +6,13 @@
  * the launcher's Display and General pages):
  *
  *   Internal resolution  [video] internal_resolution: Game default or a fixed
- *                        1x..32x; 4x when nothing is saved. Automatic
+ *                        1x..32x; title scale (normally 4x) when unset. Automatic
  *                        resolution, its floor and supersample are the
  *                        [video] dynamic_resolution* and supersample keys.
  *   CRT filter           [video] crt_filter, scanlines, scanline_strength
  *   Image filtering      [video] antialiasing (smooth scaling),
- *                        texture_filtering, fmv_filter and dithering
+ *                        texture_filtering, fmv_filter, dithering,
+ *                        upscaler and fsr_sharpness
  *   Post-processing      [video] antialiasing_mode, bloom, post_shader
  *   Enhanced audio       [audio] spu_hq
  *   Rewind               [video] rewind, rewind_depth, rewind_interval
@@ -19,7 +20,7 @@
  * These are player settings, not mods. The title's game.toml [video] /
  * [audio] keys stay its BASELINE: each saved setting replaces its part, and a
  * setting the player never saved keeps the baseline value, except Internal
- * resolution, which uses 4x until the player saves another choice.
+ * resolution, which uses the initial scale until the player saves another choice.
  *
  * Lifecycle:
  *
@@ -56,6 +57,8 @@ typedef struct PsxHostLook {
     int fmv_filter;             /* VIDEO_FMV_FILTER_* (config value) */
     int spu_hq;                 /* [audio] spu_hq: SPU float shadow 0/1 */
     int dithering;              /* 0 off, 1 native PS1 grid, 2 fine (OpenGL) */
+    int upscaler;               /* [video] upscaler: 0 off, 1 FSR 1 (OpenGL) */
+    int fsr_sharpness_pct;      /* [video] fsr_sharpness 0..100 */
 } PsxHostLook;
 
 typedef struct PsxHostPostLook {
@@ -75,6 +78,8 @@ typedef struct PsxHostEnhRequests {
     int image_texture_filter;   /* PSX_HOST_ENH_DEFAULT or PSX_TEXTURE_FILTER_* */
     int image_fmv_filter;       /* PSX_HOST_ENH_DEFAULT or VIDEO_FMV_FILTER_* */
     int image_dithering;        /* PSX_HOST_ENH_DEFAULT or 0..2 */
+    int image_upscaler;         /* PSX_HOST_ENH_DEFAULT, 0 off or 1 FSR 1 */
+    int image_fsr_sharpness;    /* 0..100; applies while FSR 1 is chosen */
     int audio;                  /* 0 baseline, 1 on, 2 off */
     int rewind;                 /* Rewind on */
     int rewind_depth;           /* 50 / 100 / 150 / 200 */
@@ -107,9 +112,18 @@ typedef struct PsxHostResolution {
 } PsxHostResolution;
 
 #define PSX_HOST_ENH_STRENGTH_DEFAULT 50
+#define PSX_HOST_ENH_FSR_SHARPNESS_DEFAULT 90
 #define PSX_HOST_ENH_REWIND_DEPTH_DEFAULT 50
 #define PSX_HOST_ENH_REWIND_INTERVAL_DEFAULT 15
-#define PSX_HOST_ENH_RESOLUTION_DEFAULT PSX_IR_SCALE(4)
+/* Optional title.toml [build] definitions entry, e.g. PSX_TITLE_DEFAULT_SCALE=3.
+ * Only seeds an unset player preference. Explicit choices still win. */
+#ifndef PSX_TITLE_DEFAULT_SCALE
+#define PSX_TITLE_DEFAULT_SCALE 4
+#endif
+#if PSX_TITLE_DEFAULT_SCALE < 1 || PSX_TITLE_DEFAULT_SCALE > 32
+#error "PSX_TITLE_DEFAULT_SCALE must be an integer from 1 to 32"
+#endif
+#define PSX_HOST_ENH_RESOLUTION_DEFAULT PSX_IR_SCALE(PSX_TITLE_DEFAULT_SCALE)
 
 /* The effective look: the baseline, with every part a saved setting names
  * replaced. Pure. */
@@ -135,6 +149,12 @@ static inline PsxHostLook psx_host_enh_resolve(const PsxHostLook* baseline,
             out.fmv_filter = req->image_fmv_filter;
         if (req->image_dithering != PSX_HOST_ENH_DEFAULT)
             out.dithering = req->image_dithering;
+        if (req->image_upscaler != PSX_HOST_ENH_DEFAULT) {
+            out.upscaler = req->image_upscaler ? 1 : 0;
+            /* The sharpness belongs to the player's own FSR choice; Game
+             * default keeps the title's look, its sharpness included. */
+            if (out.upscaler) out.fsr_sharpness_pct = req->image_fsr_sharpness;
+        }
     }
     if (req->audio) out.spu_hq = req->audio == 1;
     return out;
@@ -160,7 +180,7 @@ static inline PsxHostPostLook psx_host_enh_resolve_post(
 static inline PsxHostResolution psx_host_enh_resolve_resolution(
         const PsxHostResolution* baseline, const PsxHostEnhRequests* req) {
     /* No request is the native reference; a saved Game default opts into the
-     * title baseline. Fresh profiles select fixed 4x. */
+     * title baseline. Fresh profiles select the initial scale. */
     PsxHostResolution out = {PSX_IR_NATIVE, 0, baseline->dynamic_resolution_min, 1000};
     if (req->resolution) {
         out = *baseline;
@@ -198,7 +218,7 @@ static inline int psx_host_enh_render_scale(int value, int ref_lines,
 void psx_host_enh_reset(void);
 
 /* The player's settings, kept across sessions. clear() is a fresh profile
- * (Internal resolution 4x, nothing else); set() records one validated
+ * (Internal resolution at the initial scale, nothing else); set() records one validated
  * settings.toml value by its "section.key" id and returns 0 for an id that is
  * not one of these settings. Neither touches the running session. */
 void psx_host_enh_player_clear(void);
@@ -216,10 +236,12 @@ int psx_host_enh_parse_smoothing(const char* text);     /* default smooth sharp 
 int psx_host_enh_parse_texture_filter(const char* text);/* default nearest bilinear stable xbr */
 int psx_host_enh_parse_fmv_filter(const char* text);    /* default nearest bilinear sharp bicubic */
 int psx_host_enh_parse_dithering(const char* text);     /* default off native fine */
+int psx_host_enh_parse_upscaler(const char* text);      /* default off fsr1 */
+int psx_host_enh_parse_fsr_sharpness(const char* text); /* 0..100, else 90 */
 int psx_host_enh_parse_rewind_depth(const char* text);  /* "50" "100" "150" "200" */
 int psx_host_enh_parse_rewind_interval(const char* text);/* "1" "4" "8" "12" "15" */
 /* "default" -> PSX_IR_UNSET; fixed 1x..32x and legacy height ids are retained.
- * Missing/unknown option text uses the shared 4x default. */
+ * Missing/unknown option text uses the initial scale. */
 int psx_host_enh_parse_internal_resolution(const char* text);
 int psx_host_enh_parse_resolution_min(const char* text);
 int psx_host_enh_parse_supersample(const char* text);

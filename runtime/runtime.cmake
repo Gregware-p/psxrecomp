@@ -154,6 +154,8 @@ option(PSX_LOBBY_DEV_LIST "Lobby browser ignores game_version (dev testing only)
 # choices preserved. See runtime/playtest_diagnostics.cmake.
 include("${CMAKE_CURRENT_LIST_DIR}/psx_release_channel.cmake")
 set(PSX_SDL_BACKEND "SDL3" CACHE STRING "SDL backend (SDL3 or SDL2)")
+option(PSX_WINDOWS_RAW_MULTITAP
+    "Use independent Raw Input reports for Windows SDL3 gamepads" OFF)
 set_property(CACHE PSX_SDL_BACKEND PROPERTY STRINGS SDL3 SDL2)
 string(TOUPPER "${PSX_SDL_BACKEND}" _psx_sdl_backend)
 if(NOT _psx_sdl_backend STREQUAL "SDL3" AND
@@ -1442,6 +1444,9 @@ function(_psxrt_stage_mod_catalog target preloaded_dir)
             "psxrecomp: ${target} excludes framework builtin mod(s): "
             "${_excluded_pretty}")
     endif()
+    if(PSX_SPEEDRUN)
+        set(_builtin_ids "")
+    endif()
     foreach(_id IN LISTS _builtin_ids)
         list(APPEND _ids "${_id}")
         list(APPEND _builtin_copy
@@ -1911,6 +1916,11 @@ function(psxrecomp_add_runtime_target target)
         target_compile_definitions(${target} PRIVATE PSX_DISABLE_HEADROOM_COUNTERS=1)
     endif()
     psxrecomp_sha256_file(${target})
+    # Standalone device tools do not link the host timing ring.
+    set_property(SOURCE ${PSXRECOMP_ROOT}/runtime/src/sio.c
+                        ${PSXRECOMP_ROOT}/runtime/src/gpu.c
+                        ${PSXRECOMP_ROOT}/runtime/src/spu.c
+                 APPEND PROPERTY COMPILE_DEFINITIONS PSX_RECORD_GUEST_LATENCY=PSX_HAS_DIAGNOSTIC_RINGS)
     set(_execution_contract
         "${PSXRECOMP_ROOT}/runtime/src/gte.cpp"
         "${PSXRECOMP_ROOT}/runtime/src/pgxp.cpp"
@@ -2331,6 +2341,9 @@ function(psxrecomp_add_runtime_target target)
             "MAX_PLAYERS must be in 1..8 (got ${PSXRT_MAX_PLAYERS})")
     endif()
     message(STATUS "psxrecomp ${target}: PSX_MAX_PLAYERS=${PSXRT_MAX_PLAYERS}")
+    if(WIN32 AND PSX_SDL3 AND PSX_WINDOWS_RAW_MULTITAP)
+        target_compile_definitions(${target} PRIVATE PSX_WINDOWS_RAW_MULTITAP=1)
+    endif()
 
     psxrt_resolve_memcard_slots(PSXRT_MEMCARD_SLOTS "${PSXRT_MEMCARD_SLOTS}")
 
@@ -2462,6 +2475,10 @@ function(psxrecomp_add_runtime_target target)
         endif()
     endforeach()
     set_property(TARGET ${target} PROPERTY PSXRT_AUDIT_MOD_DIRS "${PSXRT_AUDIT_MOD_DIRS}")
+    if(PSX_SPEEDRUN)
+        include("${PSXRECOMP_ROOT}/cmake/Speedrun.cmake")
+        psx_speedrun_profile("${target}")
+    endif()
     _psxrt_stage_mod_catalog("${target}" "${PSXRT_PRELOADED_MODS_DIR}"
             ${PSXRT_EXCLUDE_BUILTIN_MODS})
     endif()
@@ -2656,6 +2673,31 @@ function(psxrecomp_add_runtime_target target)
         recomp_target_launcher_ui(${target} ${_psx_recomp_ui_args})
         target_compile_definitions(${target} PRIVATE
             RECOMP_UI_PSX_HAS_REWIND=$<BOOL:${PSXRECOMP_HAS_RBENGINE_SNAP}>)
+    endif()
+
+    # The F7 save-state browser is recomp-ui's shared component
+    # (recomp_state_browser.h; runtime/src/psx_savestate_menu.c adapts it). The
+    # launcher call above already compiled it in; a build without the launcher
+    # (oracle, PSX_RECOMP_UI=OFF) compiles it from RECOMP_UI_ROOT when one is
+    # given. Without any recomp-ui the build has no browser and F7 says so.
+    # A launcher build on a recomp-ui pin from before the browser stops here,
+    # so a player build cannot lose the browser quietly.
+    set(_psx_state_browser OFF)
+    if(RECOMP_UI_ROOT AND EXISTS "${RECOMP_UI_ROOT}/cmake/recomp_state_browser.cmake")
+        include("${RECOMP_UI_ROOT}/cmake/recomp_state_browser.cmake")
+        recomp_target_state_browser(${target})
+        set(_psx_state_browser ON)
+    elseif(PSX_RECOMP_UI AND NOT PSXRT_ORACLE)
+        message(FATAL_ERROR
+            "The recomp-ui at ${RECOMP_UI_ROOT} predates the shared save-state "
+            "browser (cmake/recomp_state_browser.cmake) that this psxrecomp's "
+            "F7 menu uses. Move the game's recomp-ui submodule to a commit "
+            "that has it.")
+    endif()
+    if(_psx_state_browser)
+        target_compile_definitions(${target} PRIVATE PSX_HAS_STATE_BROWSER=1)
+    else()
+        message(STATUS "psxrecomp: ${target} has no recomp-ui, so no F7 save-state browser")
     endif()
 
     if(PSX_OPENXR)

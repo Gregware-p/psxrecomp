@@ -192,6 +192,9 @@ struct CodeGenConfig {
     std::vector<PSXRecompV4::WidescreenCullKeepSite> ws_cull_keep_sites;
     // [[widescreen.cull.sxy]] packed-SXY AND folds (left edge widened).
     std::vector<PSXRecompV4::WidescreenSxyCullSite> ws_cull_sxy_sites;
+    // [[widescreen.cull.window]] camera-relative screen-X windows. The lower
+    // site and upper test are widened only where all five words match.
+    std::vector<PSXRecompV4::WidescreenCullWindowSite> ws_cull_window_sites;
     std::vector<PSXRecompV4::WidescreenMaskedRejectSite> ws_cull_masked_reject_sites;
     std::vector<PSXRecompV4::WidescreenPackedXSite> ws_cull_packed_x_sites;
     std::vector<PSXRecompV4::WidescreenCullScaleSite> ws_cull_scale_sites;
@@ -487,6 +490,8 @@ private:
     std::string emit_interrupt_check(uint32_t resume_pc, const std::string& indent) const;
     std::string emit_interrupt_check_expr(const std::string& resume_pc_expr,
                                           const std::string& indent) const;
+    // Debug-build call observer (call_hist) at a jal / jalr-$ra site.
+    std::string emit_call_observe(const std::string& target_expr, uint32_t site) const;
 
 public:
     bool cps_enabled() const { return cps_enabled_; }
@@ -534,6 +539,11 @@ private:
                                       PgxpPlainSpan* precision_span = nullptr);
     std::string translate_instruction_core(uint32_t addr, uint32_t instr,
         const std::string& memory_addr = "", uint32_t original_instruction = 0);
+    // lwc2_load_pc_mark: the PSX_DEBUG_LOAD_PC statement an LWC2 places
+    // after its GTE stall (empty for every other instruction).
+    std::string translate_instruction_core_body(uint32_t addr, uint32_t instr,
+        const std::string& memory_addr, uint32_t original_instruction,
+        const std::string& lwc2_load_pc_mark);
     // The [[draw_distance.clamp]] statement for (addr, instr), or "".
     std::string draw_distance_clamp_prefix(uint32_t addr, uint32_t instr) const;
     std::string mod_instruction_call(uint32_t addr, uint32_t instr) const;

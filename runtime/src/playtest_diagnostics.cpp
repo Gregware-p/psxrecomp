@@ -13,6 +13,9 @@
 #include "mod_netplay.h"
 #include "mod_runtime.h"
 #include "execution_profile.h"
+#ifdef PSX_SPEEDRUN
+#include "speedrun.h"
+#endif
 #include "host_osd.h"
 #include "memcard.h"
 #include "savestate.h"
@@ -107,6 +110,13 @@ std::filesystem::path application_directory() {
 #endif
 
 void recording_location(const std::string& message) {
+#ifdef PSX_SPEEDRUN
+    // Runs and reviews have their own folders. Leave any ordinary install's
+    // troubleshooting pointer untouched.
+    if (message.rfind("Recording FAILED", 0) == 0)
+        std::fprintf(stderr, "speedrun: %s\n", message.c_str());
+    return;
+#endif
     /* Independent of configured memory-card paths, mods paths and cwd. */
     try {
         auto root = application_directory();
@@ -127,7 +137,47 @@ void report_stats() {
     stats = {};
 }
 
+#if PSX_HAS_DIAGNOSTIC_RINGS
+uint32_t first_card_txn;
+bool card_capture;
+
+void write_card_tail() {
+    if (!card_capture) return;
+    card_capture = false;
+    sio_card_publish_sample(UINT32_MAX, nullptr, nullptr);
+    const SioTxnEntry *ring = nullptr;
+    int head = 0;
+    const uint32_t next = sio_get_card_txns(&ring, &head, nullptr);
+    // A transaction already open at recording start may still be in flight.
+    const bool before_first = next == first_card_txn - 1;
+    const uint32_t n = before_first ? 0 : std::min<uint32_t>(next - first_card_txn, SIO_TXN_CAP);
+    // Never serialize the protocol payload, card contents or a host path.
+    // The tail is session-local, including across state-load boundaries.
+    try {
+        std::ofstream out(recording_folder / "card-transactions.csv");
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out << "txn,slot,command,sector,end_reason,start_us,end_us,publish_row,publish_us,publish_result\n";
+        auto emit = [&](const SioTxnEntry& t) {
+            out << t.txn_seq << ',' << unsigned(t.slot) << ',' << unsigned(t.cmd) << ','
+                << t.sector << ',' << unsigned(t.end_reason) << ',' << t.start_us << ','
+                << t.end_us << ',' << (t.publish_row == UINT32_MAX ? -1 : int64_t(t.publish_row))
+                << ',' << t.publish_us << ',' << t.publish_result << '\n';
+        };
+        for (uint32_t i = 0; i < n; ++i)
+            emit(ring[(head + SIO_TXN_CAP - n + i) % SIO_TXN_CAP]);
+        if (const auto *live = sio_get_card_txn_live())
+            if (!before_first && live->txn_seq == next) emit(*live);
+        out.close();
+    } catch (const std::exception& error) {
+        fprintf(stderr, "psxrecomp.diagnostics: card timing unavailable: %s\n", error.what());
+    }
+}
+#endif
+
 void close_recording() {
+#if PSX_HAS_DIAGNOSTIC_RINGS
+    write_card_tail();
+#endif
     recording.close();
     telemetry.close();
     if (!telemetry && !telemetry_failed) {
@@ -291,9 +341,21 @@ void seed_first_row() {
 }
 
 std::string session_json(bool netplay) {
+    const auto display = psx_playtest_diagnostic::presentation_settings();
     std::ostringstream out;
     out << "{\n  \"format_version\": 1,\n  \"input_format\": \"" PSX_DIAGNOSTIC_INPUT_FORMAT "\",\n"
+#ifdef PSX_SPEEDRUN
+        << "  \"version\": \"" PSX_RUN_VERSION "\",\n  \"source_commit\": \"" PSX_RUN_COMMIT "\",\n"
+        << "  \"mode\": \"" << (speedrun_playback ? "playback" : "live") << "\",\n"
+#endif
         << "  \"telemetry_format\": \"psxrecomp-telemetry-v2\",\n"
+        << "  \"initial_panel_hz\": " << display.panel_hz
+        << ",\n  \"initial_pacer_hz\": " << display.pacing_hz
+        << ",\n  \"initial_fullscreen_mode\": " << display.fullscreen_mode
+        << ",\n  \"initial_gl_swap_interval\": ";
+    if (display.gl_swap_interval == -2) out << "null";
+    else out << display.gl_swap_interval;
+    out << ",\n"
         << "  \"visual_verification\": \"unavailable: no independent pixel comparison\",\n"
         << "  \"game_id\": \"" PSX_DIAGNOSTIC_GAME_ID "\",\n"
         << "  \"boundary\": \"guest-vblank-sio-pad-state\",\n"
@@ -314,10 +376,14 @@ void begin_recording() {
         // The writer destructor remains an idempotent early-exit fallback.
         static const bool cleanup_registered = std::atexit(close_recording) == 0;
         if (!cleanup_registered) throw std::runtime_error("cannot register diagnostic shutdown");
+#ifdef PSX_SPEEDRUN
+        const auto folder = speedrun_directory();
+#else
         auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         const auto folder = psx_playtest_diagnostic_session_directory(
             application_directory(), PSX_DIAGNOSTIC_GAME_ID, "session-" + std::to_string(stamp));
+#endif
         recording_folder = folder;
         recording.open(folder / "inputs.csv", std::string("# " PSX_DIAGNOSTIC_INPUT_FORMAT "\n# execution ") +
             PSX_EXECUTION_ID + "\n# plan " + plan_identity() + "\n# build " + build_identity() + "\n");
@@ -325,6 +391,12 @@ void begin_recording() {
         telemetry.open(folder / "telemetry.csv", psx_playtest_diagnostic::TelemetryHeader, "");
         telemetry_failed = !telemetry;
         if (telemetry_failed) fprintf(stderr, "psxrecomp.diagnostics: telemetry unavailable: %s; input capture continues\n", telemetry.error_text());
+#if PSX_HAS_DIAGNOSTIC_RINGS
+        int open = 0;
+        first_card_txn = sio_get_card_txns(nullptr, nullptr, &open) + unsigned(open);
+        sio_card_publish_sample(0, nullptr, nullptr);
+        card_capture = true;
+#endif
         telemetry_start = telemetry_last = std::chrono::steady_clock::now();
         incident = 0; incident_held = false;
         std::ofstream metadata(folder / "session.json");
@@ -424,6 +496,14 @@ void capture_telemetry(const Row& input) {
     row[30] = render_pass_verification_enabled(); row[31] = render.verify_checks != 0;
     row[32] = 0; row[33] = 0; // No independent visual oracle is wired here.
     row[35] = video.present_status_available;
+    psx_playtest_diagnostic::sample_timing(row);
+#if PSX_HAS_DIAGNOSTIC_RINGS
+    uint32_t count;
+    uint64_t elapsed;
+    sio_card_publish_sample(sequence + 1, &count, &elapsed);
+    row[57] = count;
+    row[58] = int64_t(elapsed);
+#endif
     telemetry.native(row);
     if (!telemetry) {
         telemetry_failed = true;
@@ -493,6 +573,9 @@ std::string input_line(unsigned seat, uint16_t buttons, uint32_t frame) {
     if (!held) text += " -";
     text += "  F" + std::to_string(frame);
     if (replay_failed || recording_failed) text += " ERROR";
+#ifdef PSX_SPEEDRUN
+    else if (speedrun_playback) text += " PLAY";
+#endif
     else if (replaying) text += input_only ? " ROUTE" : " PLAY";
     else if (recording.is_open()) text += " REC";
     return text;
@@ -541,13 +624,30 @@ void tick() {
     /* Never admit rows of a baseline segment from the normal boot while the
      * auto-load is still pending. */
     if (!replay_path.empty() && !baseline_path.empty() && !baseline_loaded) return;
-    if (replay_path.empty() && recording_failed && !recording.is_open()) return;
+    if (replay_path.empty() && recording_failed && !recording.is_open()) {
+#ifdef PSX_SPEEDRUN
+        speedrun_failure("diagnostics error");
+        speedrun_tick(sequence, 0xffff);
+#endif
+        return;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const bool starting = !started;
     if (!started) {
         if (!replay_path.empty()) started = true;
         else begin_recording();
     }
+#ifdef PSX_SPEEDRUN
+    if (recording_failed) speedrun_failure("diagnostics unavailable");
+    speedrun_tick(sequence, sio_get_pad_buttons_slot(0));
+#if PSX_DIAGNOSTIC_WITH_OSD
+    // The only speedrun display preference belongs to the replay source.
+    if (speedrun_playback && speedrun_show_inputs) {
+        const auto line = input_line(0, sio_get_pad_buttons_slot(0), sequence);
+        host_osd_set_diagnostics(line.c_str(), nullptr);
+    }
+#endif
+#endif
     Row row = sample(sequence);
     if (replaying) {
         verify(row);
@@ -596,6 +696,10 @@ void reset_session() {
 }
 
 void activate() {
+#ifdef PSX_SPEEDRUN
+    // Only the versioned controller replay may supply recorded inputs.
+    const char *path = nullptr, *baseline = nullptr;
+#else
 #ifndef PSX_NO_DEBUG_TOOLS
     const char* route = getenv("PSX_DIAGNOSTIC_INPUT_ONLY");
     input_only = route && !strcmp(route,"1");
@@ -611,8 +715,9 @@ void activate() {
     }
 #endif
     const char *path = getenv("PSX_DIAGNOSTIC_REPLAY");
-    replay_path = path ? path : "";
     const char *baseline = getenv("PSX_DIAGNOSTIC_BASELINE");
+#endif
+    replay_path = path ? path : "";
     baseline_path = baseline ? baseline : "";
     try { (void)build_identity(); }
     catch(const std::exception& error) {

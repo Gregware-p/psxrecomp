@@ -28,6 +28,7 @@
 
 #include "bios_address_model.h"   // BiosAddrCopy (BiosConfig::address_copies)
 #include "recompiler_patch.h"
+#include "../../runtime/include/psx_special_devices.h"
 
 namespace PSXRecompV4 {
 
@@ -40,6 +41,8 @@ namespace PSXRecompV4 {
  * "analog_hold"; "analog"/"digital" keep their meaning (a live DualShock). */
 enum PadMode { PAD_MODE_ANALOG = 1, PAD_MODE_DIGITAL = 2, PAD_MODE_NEGCON = 3,
                PAD_MODE_ANALOG_HOLD = 4 };
+static_assert(PAD_MODE_NEGCON == kSpecialDeviceNegconPadMode,
+              "psx_special_devices.h names the neGcon pad mode");
 
 // Renderer IDs shared by game.toml/settings parsing and runtime startup.
 // OpenGL is the default because the Windows software/SDL_Renderer path is slow
@@ -118,6 +121,21 @@ struct WidescreenSxyCullSite {
     std::vector<uint32_t> vertex_regs;     // the SXY operand of each AND
     uint32_t consumer_address = 0;         // beq/bne r, zero after the fold
     uint32_t consumer_expected = 0;
+};
+
+// One camera-relative screen-X window ([[widescreen.cull.window]]):
+//   [0] addiu LO, CAM, -W     lower bound          (widened: CAM - W - m)
+//   [1] slt   T, LO, X        lower test           (unchanged)
+//   [2] beq   T, zero, reject lower branch         (unchanged)
+//   [3] slt   T, X, CAM       upper test           (widened: X < CAM + m)
+//   [4] beq   T, zero, reject upper branch         (unchanged)
+// [3] is either the delay slot of [2] or the instruction after it. All five
+// words are the identity: an overlay or dirty-RAM variant whose words differ
+// in any slot is untouched.
+struct WidescreenCullWindowSite {
+    static constexpr size_t kSlots = 5;
+    std::array<uint32_t, kSlots> addresses{};
+    std::array<uint32_t, kSlots> expected{};
 };
 
 // Aspect-scaled 12-bit angular half-extent. These sites load a positive angle
@@ -662,6 +680,12 @@ struct RuntimeConfig {
     // grid, identical guest VRAM at every scale; 2 "fine" = elective pattern
     // per internal-resolution pixel; 0 "off" = true colour. OpenGL only.
     int                   video_dithering = 1;
+    // upscaler: 0 "off" (default), 1 "fsr1" = AMD FidelityFX Super Resolution
+    // 1 on the OpenGL present while the rendered image is smaller than the
+    // window. fsr_sharpness 0..100 is its RCAS strength (90 = AMD's 0.2 stops).
+    // Presentation only.
+    int                   video_upscaler = 0;
+    int                   video_fsr_sharpness = 90;
     bool                  video_pgxp_color_correction = false;
     int                   video_pgxp_seam = 0;
     double                video_pgxp_depth_threshold = 4096.0;
@@ -939,6 +963,15 @@ struct RuntimeConfig {
     // to compensate a title's own internal stick deadzone. Absent => 0.
     bool                  has_anti_deadzone = false;
     int                   anti_deadzone     = 0;
+
+    // special_devices: the special controller devices this title offers its
+    // players, as SpecialDevice bits (psx_special_devices.h). game.toml
+    // [controller] special_devices = ["mouse", "guncon", "negcon", "jogcon"].
+    // Default none: only the standard pads (digital, DualShock) are offered.
+    // A device not listed is never a launcher or in-game Type, its settings
+    // are not listed, a saved choice of it falls back to the standard pad,
+    // and a steering wheel stays a standard pad unless "jogcon" is listed.
+    unsigned              controller_special_devices = kSpecialDevicesNone;
 
 };
 
@@ -1584,6 +1617,10 @@ struct GameConfig {
     std::vector<ModImmediateSite> mod_immediate_sites;
     // Guarded SLTU on SX<<16 against screen width<<16; both wide edges.
     std::vector<WidescreenPackedXSite> ws_cull_packed_x_sites;
+    // [[widescreen.cull.window]] camera-relative screen-X windows, guarded by
+    // all five instruction words. Empty by default; identity at 4:3; regen
+    // required. Enters the overlay-cache identity only when non-empty.
+    std::vector<WidescreenCullWindowSite> ws_cull_window_sites;
     // A title-certified precision contract, not a generic register heuristic.
     // Keys are function entries; values are linked C guard identifiers.
     std::map<uint32_t,std::string> geometry_control_frames;
@@ -1701,6 +1738,7 @@ struct UserSettings {
     // Netplay Lobbies visit; Change Player Name updates it.
     bool has_netplay_player_name = false; std::string netplay_player_name;
     bool has_netplay_lobby_url = false; std::string netplay_lobby_url;
+    std::string base_aspect; // Shape of the original picture, separate from view expansion.
     bool has_aspect_ratio   = false; int  aspect_num     = 4; // display aspect W:H
                                      int  aspect_den     = 3; // (4:3 = native)
     // Preserved legacy field; no ordinary runtime consumer. No GUI checkbox
@@ -1758,9 +1796,8 @@ struct UserSettings {
         "keyboard", "none", "none", "none", "none", "none", "none", "none"};
     bool has_p_mode[kMaxControllerPlayers] = {};
     int  p_mode[kMaxControllerPlayers] = {
-        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG,
-        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG,
-        PAD_MODE_ANALOG, PAD_MODE_ANALOG};
+        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG,
+        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG};
     bool has_p_deadzone[kMaxControllerPlayers] = {};
     int  p_deadzone[kMaxControllerPlayers] = {
         3277, 3277, 3277, 3277, 3277, 3277, 3277, 3277};  /* ~10% of 32767 */

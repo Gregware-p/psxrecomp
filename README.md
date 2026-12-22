@@ -155,6 +155,11 @@ and building an executable. The sections below are the broader reference.
 
 ### Build requirements
 
+For titles using compressed code banks or shared asset decoding, install
+stable Rust and Cargo. Native MinGW consumers also need the
+`x86_64-pc-windows-gnu` Rust target. The engine builds its pinned decoder
+during source preparation. Players need no additional tools.
+
 Every platform needs **Git**, **Python 3**, **CMake 3.20+**, **Ninja**, and a
 C/C++ compiler (the recompiler is C++20; the runtime is C99 + C++17). SDL3 is
 fetched automatically if no system package is found.
@@ -552,7 +557,7 @@ See [`docs/STRING_TRANSLATION.md`](docs/STRING_TRANSLATION.md); *Tsumu Light*
 |---|---|
 | **OpenGL** | **Default.** GPU-authoritative VRAM/FBO renderer; moves rasterization and supersampling onto the GPU. |
 | **Vulkan** | **Experimental.** Built when the SDK is present, opt-in at runtime; falls back to OpenGL if unavailable. |
-| **Software** | CPU rasterizer — the reference look, and the most portable fallback. |
+| **Software** | CPU rasterizer — the reference look, and the most portable fallback. Not offered to players (launcher and in-game menu list OpenGL and, where offered, Vulkan); developers select it with `--renderer software` or `game.toml [video] renderer = "software"`, and the runtime falls back to it when the hardware renderer cannot start. |
 
 ### Geometry enhancements (opt-in)
 

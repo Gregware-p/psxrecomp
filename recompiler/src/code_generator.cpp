@@ -445,6 +445,16 @@ std::string CodeGenerator::emit_interrupt_check(uint32_t resume_pc,
     return indent + precision_operation_receipt_ + fmt::format("PSX_BLOCK_EDGE(cpu, 0x{:08X}u);\n", runtime_pc(resume_pc));
 }
 
+// call_hist (debug_server.c) counts executed call instructions by target.
+// Only the emitter knows a CPS transfer is a call: at the trampoline a jal,
+// a return and a jump all look like "cpu->pc = X; return". The macro is
+// ((void)0) in release builds (cpu_state.h).
+std::string CodeGenerator::emit_call_observe(const std::string& target_expr,
+                                             uint32_t site) const {
+    return config_.indent + fmt::format("PSX_DEBUG_CALL_OBSERVE({}, 0x{:08X}u);\n",
+                                        target_expr, runtime_pc(site));
+}
+
 std::string CodeGenerator::emit_interrupt_check_expr(const std::string& resume_pc_expr,
                                                      const std::string& indent) const {
     if(precision_region_body_) return
@@ -1371,8 +1381,37 @@ std::string CodeGenerator::translate_instruction(uint32_t addr, uint32_t instr,
     return hook + config_.indent + clamp + "\n" + body;
 }
 
+// ramread (debug_server.c) names the instruction behind a main-RAM read: every
+// guest load (LB/LH/LWL/LW/LBU/LHU/LWR/LWC2) publishes its PC first. The macro
+// is ((void)0) in release executables and one flag test otherwise (cpu_state.h).
+// The mark is the last statement before the load's read helper: no cycle
+// charge may sit between them, since a charge can run device events that read
+// RAM. LWC2 therefore marks after its GTE stall (psx_gte_stall advances the
+// clock); the helpers' own load timing parks the PC (memory.c, and
+// psx_direct_memory.h in overlay DLLs).
+// A [[mod_instruction]] memory site recurses with its rewritten address: the
+// inner call publishes, after psx_mod_memory_address has run, so nothing the
+// mod reads can take the PC.
 std::string CodeGenerator::translate_instruction_core(uint32_t addr, uint32_t instr,
     const std::string& memory_addr, uint32_t original_instruction) {
+    const uint32_t opcode = (instr >> 26) & 0x3Fu;
+    const bool load = (opcode >= 0x20u && opcode <= 0x26u) || opcode == 0x32u;
+    const bool mark = load &&
+        !(memory_addr.empty() && !mod_instruction_call(addr, instr).empty());
+    const std::string load_pc_mark = mark
+        ? fmt::format("PSX_DEBUG_LOAD_PC(0x{:08X}u); ", runtime_pc(addr)) : std::string();
+    std::string body = translate_instruction_core_body(addr, instr, memory_addr,
+        original_instruction, opcode == 0x32u ? load_pc_mark : std::string());
+    if (!mark || opcode == 0x32u) return body;
+    const size_t at = body.compare(0, config_.indent.size(), config_.indent) == 0
+        ? config_.indent.size() : 0u;
+    body.insert(at, load_pc_mark);
+    return body;
+}
+
+std::string CodeGenerator::translate_instruction_core_body(uint32_t addr, uint32_t instr,
+    const std::string& memory_addr, uint32_t original_instruction,
+    const std::string& lwc2_load_pc_mark) {
     uint32_t opcode = (instr >> 26) & 0x3F;
     uint32_t funct = instr & 0x3F;
     const bool memory = (opcode >= 0x20 && opcode <= 0x26) || opcode == 0x28 || opcode == 0x29 ||
@@ -1393,6 +1432,63 @@ std::string CodeGenerator::translate_instruction_core(uint32_t addr, uint32_t in
     }
 
     std::string code;
+
+    // [[widescreen.cull.window]]: a camera-relative screen-X window. The
+    // lower site (addiu LO, CAM, -W) becomes CAM - W - m and the upper test
+    // (slt T, X, CAM) becomes X < CAM + m; the lower test and both branches
+    // stay vanilla. Emitted only when all five words read back exactly from
+    // this image (in this instruction's segment): the main EXE fails on any
+    // mismatch, an overlay variant with another word in any slot is vanilla.
+    // Checked first so no single-instruction kind at the same address wins.
+    if (!config_.ws_cull_window_sites.empty() &&
+        (opcode == 0x09u || (opcode == 0x00u && funct == 0x2Au))) {
+        for (const auto& site : config_.ws_cull_window_sites) {
+            const uint32_t phys = addr & 0x1FFFFFFFu;
+            const bool lower = (site.addresses[0] & 0x1FFFFFFFu) == phys;
+            const bool upper = (site.addresses[3] & 0x1FFFFFFFu) == phys;
+            if (!lower && !upper) continue;
+            const uint32_t segment = addr & ~0x1FFFFFFFu;
+            uint32_t bad_addr = 0, bad_want = 0, bad_got = 0;
+            bool ok = true;
+            for (size_t i = 0; ok && i < site.addresses.size(); i++) {
+                const uint32_t a = segment | (site.addresses[i] & 0x1FFFFFFFu);
+                const uint32_t want = site.expected[i];
+                uint32_t got = ~want;
+                if (a == addr) got = instr;
+                else if (const auto w = exe_.read_word(a)) got = *w;
+                if (got != want) {
+                    ok = false;
+                    bad_addr = a; bad_want = want; bad_got = got;
+                }
+            }
+            if (!ok) {
+                if (config_.overlay_mode) continue;
+                fmt::print(stderr,
+                           "ERROR: [[widescreen.cull.window]] expected 0x{:08X} at "
+                           "0x{:08X}, found 0x{:08X}\n",
+                           bad_want, bad_addr, bad_got);
+                std::exit(1);
+            }
+            std::string window;
+            if (lower) {
+                window = fmt::format(
+                    "{} = psx_ws_cull_window_lower({}, {});",
+                    reg_name(get_rt(instr)), reg_name(get_rs(instr)),
+                    (int)get_imm16(instr));
+            } else {
+                window = fmt::format(
+                    "{} = psx_ws_cull_window_upper({}, {});",
+                    reg_name(get_rd(instr)), reg_name(get_rs(instr)),
+                    reg_name(get_rt(instr)));
+            }
+            // The ordinary ALU shadow update, as for the vanilla instruction.
+            if (!precision_operation_body_)
+                PSXRecomp::append_pgxp_hooks(instr, window, memory_addr);
+            return config_.indent + window +
+                   (lower ? "  /* ws window lower bound */" : "  /* ws window upper test */") +
+                   comment;
+        }
+    }
 
     // Full-word-guarded terrain-frustum half-angle constants. Scaling the
     // tangent is the geometric counterpart of widening the horizontal
@@ -2411,12 +2507,12 @@ std::string CodeGenerator::translate_instruction_core(uint32_t addr, uint32_t in
                      * register may hold a MASKED value (write helper), and
                      * the shadow must validate against the word as loaded. */
                     if (special) {
-                        code = gte_stall + fmt::format(
+                        code = gte_stall + lwc2_load_pc_mark + fmt::format(
                             "{{ uint32_t _pgxa = {}; uint32_t _pgxv = psx_cyc_lwc2_read(cpu, _pgxa); "
                             "gte_write_data(cpu, {}, _pgxv); PGXP_COP2(0x{:08X}u, _pgxv, _pgxa); }}  /* lwc2 gte[{}] */",
                             addr, rt, instr, rt);
                     } else {
-                        code = gte_stall + fmt::format(
+                        code = gte_stall + lwc2_load_pc_mark + fmt::format(
                             "{{ uint32_t _pgxa = {}; uint32_t _pgxv = psx_cyc_lwc2_read(cpu, _pgxa); "
                             "cpu->gte_data[{}] = _pgxv; PGXP_COP2(0x{:08X}u, _pgxv, _pgxa); }}  /* lwc2 gte[{}], ({}) */",
                             addr, rt, instr, rt, addr);
@@ -3476,6 +3572,8 @@ std::string CodeGenerator::translate_basic_block(
                         if (!block.successors.empty()) {
                             cps_cur_continuations_.push_back(cont_addr);
                         }
+                        ss << emit_call_observe(fmt::format("0x{:08X}u", runtime_pc(target)),
+                                                block.exit_instr.address);
                         ss << emit_interrupt_check(target, config_.indent);
                         ss << config_.indent << fmt::format("cpu->pc = 0x{:08X}u;\n", runtime_pc(target));
                         if (native_tail_signature_ && !native_tail_caller_.empty() && !config_.overlay_mode && known_functions_.count(target)) {
@@ -3495,6 +3593,8 @@ std::string CodeGenerator::translate_basic_block(
                     // Function call (jal).  The call contract (Bug D family)
                     // guards the continuation: it may only run if the guest
                     // actually returned here with the caller's $sp.
+                    ss << emit_call_observe(fmt::format("0x{:08X}u", runtime_pc(target)),
+                                            block.exit_instr.address);
                     ss << config_.indent << "{ uint32_t _csp = cpu->gpr[29];\n";
                     ss << emit_interrupt_check(target, config_.indent);
                     if (known_functions_.count(target) > 0) {
@@ -3540,12 +3640,16 @@ std::string CodeGenerator::translate_basic_block(
                         if (!block.successors.empty()) {
                             cps_cur_continuations_.push_back(cont_addr);
                         }
+                        if (get_rd(block.exit_instr.instruction) == 31u)
+                            ss << emit_call_observe(delay_saved_target, block.exit_instr.address);
                         ss << emit_interrupt_check_expr(delay_saved_target, config_.indent);
                         ss << config_.indent << "cpu->pc = " << delay_saved_target
                            << "; return;  /* CPS jalr */\n";
                     } else {
                     // Dispatch the pre-delay latched indirect target.
                     // Dispatch indirect call — target is a runtime register value
+                    if (get_rd(block.exit_instr.instruction) == 31u)
+                        ss << emit_call_observe(delay_saved_target, block.exit_instr.address);
                     ss << emit_interrupt_check_expr(delay_saved_target, config_.indent);
                     ss << config_.indent << fmt::format("call_by_address(cpu, {});  /* jalr {} */\n",
                                                         delay_saved_target, reg_name(rs));
@@ -4691,6 +4795,11 @@ void CodeGenerator::emit_runtime_externs(std::ostream& ss) const {
     // Only for a config that lists [[widescreen.cull.sxy]] sites.
     if (!config_.ws_cull_sxy_sites.empty())
         ss << "extern uint32_t psx_ws_cull_sxy_and(uint32_t acc, uint32_t sxy); /* ws SXY reject fold, left edge (gpu.c) */\n";
+    // Only for a config that lists [[widescreen.cull.window]] sites.
+    if (!config_.ws_cull_window_sites.empty()) {
+        ss << "extern uint32_t psx_ws_cull_window_lower(uint32_t cam, int32_t imm); /* ws screen-X window lower bound (gpu.c) */\n";
+        ss << "extern uint32_t psx_ws_cull_window_upper(uint32_t x, uint32_t cam);  /* ws screen-X window upper test (gpu.c) */\n";
+    }
     ss << "extern int  psx_ws_cull_vxrange(uint32_t x, uint32_t imm); /* ws masked-u16 X window */\n";
     ss << "extern int32_t psx_ws_depth_bound(int32_t imm);            /* ws aspect-scaled far bound */\n";
     ss << "extern int32_t psx_ws_plane_nx(int32_t nx);                /* ws side-plane normal-X scale (gpu.c) */\n";
@@ -4767,6 +4876,7 @@ void CodeGenerator::emit_unaligned_helpers(std::ostream& ss, bool as_inline) con
     ss << kw << "void psx_swl(CPUState* cpu, uint32_t addr, uint32_t rt_value) {\n";
     ss << "    psx_store_cycle_barrier();\n";
     ss << "    uint32_t aligned_addr = addr & ~3u;\n";
+    ss << "    PSX_DEBUG_LOAD_PC(PSX_LOAD_PC_SKIP); /* a store: not a read for ramread */\n";
     ss << "    uint32_t word = cpu->read_word(aligned_addr);\n";
     ss << "    switch (addr & 3u) {\n";
     ss << "        case 0: word = (word & 0xFFFFFF00u) | (rt_value >> 24); break;\n";
@@ -4784,6 +4894,7 @@ void CodeGenerator::emit_unaligned_helpers(std::ostream& ss, bool as_inline) con
     ss << kw << "void psx_swr(CPUState* cpu, uint32_t addr, uint32_t rt_value) {\n";
     ss << "    psx_store_cycle_barrier();\n";
     ss << "    uint32_t aligned_addr = addr & ~3u;\n";
+    ss << "    PSX_DEBUG_LOAD_PC(PSX_LOAD_PC_SKIP); /* a store: not a read for ramread */\n";
     ss << "    uint32_t word = cpu->read_word(aligned_addr);\n";
     ss << "    switch (addr & 3u) {\n";
     ss << "        case 0: word = rt_value; break;\n";

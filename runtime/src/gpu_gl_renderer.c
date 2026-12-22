@@ -549,7 +549,8 @@ static uint64_t presentation_display_tick(void *user, uint64_t now);
 static void presentation_display_cancel(void);
 static void seq_grab(GLuint fbo, int x, int y, int w, int h, int scale, int kind);
 static void presentation_display_arm(int w, int h, int linear, int force_4_3,
-                                     const int crop[4]);
+                                     const int crop[4], uint32_t shutter,
+                                     int shutter_reveal, int shutter_total);
 static int presentation_native_display_rate(void);
 static int presentation_wide_display_rate(void);
 
@@ -709,12 +710,23 @@ static int           s_present_w = 0, s_present_h = 0;
 static GLuint        s_osd_tex = 0;
 static int           s_osd_tw = 0, s_osd_th = 0;
 static GLuint        s_present_prog = 0, s_present_vao = 0;
+static GLuint        s_transition_prog;
 static GLuint        s_xr_color_prog = 0, s_xr_native_tex = 0;
 static GLuint s_xr_surface_program,s_xr_surface_vao,s_xr_surface_vbo,s_xr_surface_tex[2];
 static GLuint s_capture_read_tex,s_capture_read_fbo;
 static int s_capture_read_w,s_capture_read_h;
 static void          gl_swap_with_osd(void);
 static int           s_post_aa = 0;   /* GL_POST_AA_*; post-process AA (post_aa_apply) */
+/* Present upscaler (gl_renderer_set_upscaler): GL_UPSCALER_OFF keeps the
+ * title's present filter; GL_UPSCALER_FSR1 runs FSR 1 EASU wherever the
+ * rendered image is smaller than the window and RCAS sharpening after it.
+ * s_fsr_easu_used: the last presented frame went through EASU (RCAS runs
+ * only then). s_fsr_rcas_con: RCAS strength, exp2(-sharpness in stops). */
+static int           s_upscaler = 0;
+static int           s_fsr_easu_used = 0;
+static float         s_fsr_rcas_con = 0.87055056f;   /* exp2(-0.2) */
+static int           s_fsr_sharpness = 90;
+static uint64_t      s_fsr_easu_frames = 0, s_fsr_rcas_passes = 0;   /* debug counters */
 static int s_native_surface_enabled, s_native_surface_pending;
 static int s_native_surface_rect[4]; /* Fresh native backbuffer content, GL coordinates. */
 static double s_native_surface_distance, s_native_surface_width, s_native_surface_units;
@@ -1095,6 +1107,16 @@ static int wide_index(GLuint fbo) {
         if (s_wide_fbo[i] == fbo) return i;
     return -1;
 }
+/* view_enabled as of the latest packet routed to each wide surface. The guest
+ * double-buffers: the displayed surface can have been drawn under a different
+ * view state than the back buffer now being drawn, so present-time centre
+ * decisions ask the presented surface, not the live view state. */
+static int s_wide_viewed[WIDE_MAX_SURF];
+static int wide_surface_center_is_canonical(GLuint fbo);
+static void wide_note_viewed(void) {
+    const int i = wide_index(g_wide_cur);
+    if (i >= 0) s_wide_viewed[i] = view_enabled;
+}
 static void wst_add(int i, int x0, int y0, int x1, int y1) {
     if (i < 0 || i >= WIDE_MAX_SURF) return;
     if (x0 < 0) x0 = 0;
@@ -1291,6 +1313,11 @@ static int s_force_present_remaining = 0;
 static int    s_hold_kind = HOLD_NONE;
 static GLuint s_hold_tex = 0;
 static GLuint s_hold_fbo = 0;
+#ifdef PSX_SPEEDRUN
+#include "speedrun.h"
+static GLuint s_run_previous;
+static int s_run_w, s_run_h, s_run_pending;
+#endif
 static int    s_hold_tw = 0, s_hold_th = 0; /* texture size in texels */
 static int    s_hold_force_4_3 = 0;
 static int    s_hold_linear = 0;
@@ -1614,6 +1641,37 @@ uint64_t gl_renderer_post_aa_passes(void) {
     return s_paa_passes;
 }
 
+/* FSR 1 upscaling. mode GL_UPSCALER_OFF / GL_UPSCALER_FSR1; sharpness_pct
+ * 0..100 maps to RCAS's 2..0 stops (100 = strongest, AMD's default 0.2 stops
+ * is 90). Presentation only: guest state, the canonical VRAM and netplay
+ * digests never see it. */
+int gl_renderer_set_upscaler(int mode, int sharpness_pct) {
+    if (mode != GL_UPSCALER_FSR1) mode = GL_UPSCALER_OFF;
+    if (sharpness_pct < 0) sharpness_pct = 0;
+    if (sharpness_pct > 100) sharpness_pct = 100;
+    GL_RT_SYNC("upscaler");
+    s_upscaler = mode;
+    s_fsr_sharpness = sharpness_pct;
+    s_fsr_rcas_con = exp2f(-2.0f * (1.0f - (float)sharpness_pct / 100.0f));
+    if (mode == GL_UPSCALER_OFF) s_fsr_easu_used = 0;
+    return 1;
+}
+int gl_renderer_upscaler(void) {
+    GL_RT_SYNC("upscaler");
+    return s_upscaler;
+}
+int gl_renderer_upscaler_engaged(void) {
+    GL_RT_SYNC("upscaler");
+    return s_upscaler == GL_UPSCALER_FSR1 && s_fsr_easu_used;
+}
+void gl_renderer_upscaler_stats(int *sharpness_pct, uint64_t *easu_frames,
+                                uint64_t *rcas_passes) {
+    GL_RT_SYNC("upscaler");
+    if (sharpness_pct) *sharpness_pct = s_fsr_sharpness;
+    if (easu_frames) *easu_frames = s_fsr_easu_frames;
+    if (rcas_passes) *rcas_passes = s_fsr_rcas_passes;
+}
+
 /* ---- shared post-pass plumbing (post-process AA, bloom) -------------------
  * Both passes work in place on the composed game image in the window: clip
  * the rect to the drawable, snapshot it into one shared copy texture (the
@@ -1780,10 +1838,94 @@ static const char *PRESENT_FS =
     "      acc += texture(u_tex, clamp((base + vec2(i, j) * st) / u_tex_size, lo, hi));\n"
     "  return acc / float(n.x * n.y);\n"
     "}\n"
+    /* FSR 1 EASU (u_sharp == 4): AMD FidelityFX Super Resolution 1.0 edge
+     * adaptive spatial upsampling, ported from ffx_fsr1.h (MIT, Copyright (c)
+     * 2021 Advanced Micro Devices, Inc.). 12 taps around the output pixel's
+     * source position; a direction and length from the luma gradients of the
+     * centre 2x2 shape an anisotropic lanczos-like kernel, deringed by the
+     * centre's min/max. Only selected while the source is smaller than the
+     * output. Taps clamp to the source rect (u_uv_rect) in texels. */
+    "vec3 easu_tap(ivec2 p, ivec2 lo, ivec2 hi){ return texelFetch(u_tex, clamp(p, lo, hi), 0).rgb; }\n"
+    "float easu_l(vec3 c){ return c.g + 0.5 * (c.r + c.b); }\n"
+    "void easu_set(inout vec2 dir, inout float len, float w,\n"
+    "              float lA, float lB, float lC, float lD, float lE){\n"
+    "  float dc = lD - lC, cb = lC - lB;\n"
+    "  float lenX = max(abs(dc), abs(cb));\n"
+    "  float dirX = lD - lB;\n"
+    "  lenX = clamp(abs(dirX) / max(lenX, 1.0e-8), 0.0, 1.0); lenX *= lenX;\n"
+    "  float ec = lE - lC, ca = lC - lA;\n"
+    "  float lenY = max(abs(ec), abs(ca));\n"
+    "  float dirY = lE - lA;\n"
+    "  lenY = clamp(abs(dirY) / max(lenY, 1.0e-8), 0.0, 1.0); lenY *= lenY;\n"
+    "  dir += vec2(dirX, dirY) * w;\n"
+    "  len += (lenX + lenY) * w;\n"
+    "}\n"
+    "void easu_acc(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2,\n"
+    "              float lob, float clp, vec3 c){\n"
+    "  vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len2;\n"
+    "  float d2 = min(dot(v, v), clp);\n"
+    "  float wB = 0.4 * d2 - 1.0, wA = lob * d2 - 1.0;\n"
+    "  wB *= wB; wA *= wA;\n"
+    "  wB = 1.5625 * wB - 0.5625;\n"
+    "  float w = wB * wA;\n"
+    "  aC += c * w; aW += w;\n"
+    "}\n"
+    "vec4 easu(vec2 uv){\n"
+    "  vec2 lo_f = min(u_uv_rect.xy, u_uv_rect.zw) * u_tex_size;\n"
+    "  vec2 hi_f = max(u_uv_rect.xy, u_uv_rect.zw) * u_tex_size;\n"
+    "  ivec2 lo = ivec2(floor(lo_f)), hi = ivec2(floor(hi_f));\n"
+    "  vec2 pp = uv * u_tex_size - 0.5;\n"
+    "  vec2 fp = floor(pp); pp -= fp;\n"
+    "  ivec2 f0 = ivec2(fp);\n"
+    /*      b c        f = f0 (0,0), g (1,0), j (0,1), k (1,1)
+     *    e f g h
+     *    i j k l
+     *      n o    */
+    "  vec3 b = easu_tap(f0 + ivec2(0,-1), lo, hi), c = easu_tap(f0 + ivec2(1,-1), lo, hi);\n"
+    "  vec3 e = easu_tap(f0 + ivec2(-1,0), lo, hi), f = easu_tap(f0, lo, hi);\n"
+    "  vec3 g = easu_tap(f0 + ivec2(1,0), lo, hi),  h = easu_tap(f0 + ivec2(2,0), lo, hi);\n"
+    "  vec3 i = easu_tap(f0 + ivec2(-1,1), lo, hi), j = easu_tap(f0 + ivec2(0,1), lo, hi);\n"
+    "  vec3 k = easu_tap(f0 + ivec2(1,1), lo, hi),  l = easu_tap(f0 + ivec2(2,1), lo, hi);\n"
+    "  vec3 n = easu_tap(f0 + ivec2(0,2), lo, hi),  o = easu_tap(f0 + ivec2(1,2), lo, hi);\n"
+    "  float bL = easu_l(b), cL = easu_l(c), eL = easu_l(e), fL = easu_l(f);\n"
+    "  float gL = easu_l(g), hL = easu_l(h), iL = easu_l(i), jL = easu_l(j);\n"
+    "  float kL = easu_l(k), lL = easu_l(l), nL = easu_l(n), oL = easu_l(o);\n"
+    "  vec2 dir = vec2(0.0); float len = 0.0;\n"
+    "  easu_set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+    "  easu_set(dir, len, pp.x * (1.0 - pp.y),         cL, fL, gL, hL, kL);\n"
+    "  easu_set(dir, len, (1.0 - pp.x) * pp.y,         fL, iL, jL, kL, nL);\n"
+    "  easu_set(dir, len, pp.x * pp.y,                 gL, jL, kL, lL, oL);\n"
+    "  float dirR = dot(dir, dir);\n"
+    "  bool zro = dirR < (1.0 / 32768.0);\n"
+    "  dirR = zro ? 1.0 : inversesqrt(dirR);\n"
+    "  dir.x = zro ? 1.0 : dir.x;\n"
+    "  dir *= dirR;\n"
+    "  len = len * 0.5; len *= len;\n"
+    "  float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
+    "  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+    "  float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;\n"
+    "  float clp = 1.0 / lob;\n"
+    "  vec3 mn = min(min(f, g), min(j, k)), mx = max(max(f, g), max(j, k));\n"
+    "  vec3 aC = vec3(0.0); float aW = 0.0;\n"
+    "  easu_acc(aC, aW, vec2( 0.0,-1.0) - pp, dir, len2, lob, clp, b);\n"
+    "  easu_acc(aC, aW, vec2( 1.0,-1.0) - pp, dir, len2, lob, clp, c);\n"
+    "  easu_acc(aC, aW, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, i);\n"
+    "  easu_acc(aC, aW, vec2( 0.0, 1.0) - pp, dir, len2, lob, clp, j);\n"
+    "  easu_acc(aC, aW, vec2( 0.0, 0.0) - pp, dir, len2, lob, clp, f);\n"
+    "  easu_acc(aC, aW, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);\n"
+    "  easu_acc(aC, aW, vec2( 1.0, 1.0) - pp, dir, len2, lob, clp, k);\n"
+    "  easu_acc(aC, aW, vec2( 2.0, 1.0) - pp, dir, len2, lob, clp, l);\n"
+    "  easu_acc(aC, aW, vec2( 2.0, 0.0) - pp, dir, len2, lob, clp, h);\n"
+    "  easu_acc(aC, aW, vec2( 1.0, 0.0) - pp, dir, len2, lob, clp, g);\n"
+    "  easu_acc(aC, aW, vec2( 1.0, 2.0) - pp, dir, len2, lob, clp, o);\n"
+    "  easu_acc(aC, aW, vec2( 0.0, 2.0) - pp, dir, len2, lob, clp, n);\n"
+    "  return vec4(clamp(aC / aW, mn, mx), 1.0);\n"
+    "}\n"
     "void main(){\n"
     "  vec2 uv = v_uv;\n"
     "  vec4 c;\n"
-    "  if (u_sharp == 2) { c = bicubic(uv); }\n"
+    "  if (u_sharp == 4) { c = easu(uv); }\n"
+    "  else if (u_sharp == 2) { c = bicubic(uv); }\n"
     "  else if (u_sharp == 3) { c = area_resolve(uv); }\n"
     "  else {\n"
     "    if (u_sharp == 1) {\n"
@@ -2819,9 +2961,9 @@ static void rebuild_mask_stencils(void) {
         }
         /* Wide surfaces: their stale rects (s_wst_*), the centre columns
          * left for later while the centre is spliced from hr. */
-        int defer = wide_fast_center_valid() && !view_enabled;
         for (int i = 0; i < WIDE_MAX_SURF; i++) {
             if (!s_wide_fbo[i]) continue;
+            int defer = wide_surface_center_is_canonical(s_wide_fbo[i]);
             if (wst_full()) wst_all(i);
             wst_rebuild(i, defer && !wst_full());
         }
@@ -3551,6 +3693,12 @@ static int wide_fast_center_valid(void) {
  * pass capture) must ask this, never wide_fast_center_valid() alone. */
 static int wide_center_is_canonical(void) {
     return wide_fast_center_valid() && !view_enabled;
+}
+/* Present / capture form for a specific surface: its centre is canonical
+ * when it was drawn without a view (see s_wide_viewed). */
+static int wide_surface_center_is_canonical(GLuint fbo) {
+    const int i = wide_index(fbo);
+    return wide_fast_center_valid() && !(i >= 0 ? s_wide_viewed[i] : view_enabled);
 }
 static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h); /* def below */
 /* True if [lo,hi] (canonical draw-x) lies strictly inside the 4:3 frame, so the
@@ -6033,6 +6181,17 @@ static void present_set_scanline(GLint uOn, GLint uStr, GLint uLines,
  * aspect is configured the 4:3 frame is stretched into it — paired with the
  * GTE X-squash (gte_set_display_aspect) this nets a wider field of view. */
 static int s_aspect_num = 4, s_aspect_den = 3;
+static int s_base_num = 4, s_base_den = 3;
+
+void gl_renderer_set_base_aspect(int num, int den) {
+    if (num <= 0 || den <= 0 || (s_base_num == num && s_base_den == den)) return;
+    GL_RT_SYNC("set_base_aspect");
+    s_base_num = num;
+    s_base_den = den;
+    s_last_present_path = -1;
+    s_force_present_remaining = 2;
+    hold_invalidate();
+}
 
 void gl_renderer_set_display_aspect(int num, int den) {
     GL_RT_SYNC("set_display_aspect");
@@ -6110,13 +6269,13 @@ void gl_renderer_set_fixed_frame(int reveal_src, int total_src) {
 }
 static void letterbox_pin_43(int ww, int wh, int *x, int *y, int *w, int *h) {
     if (s_fixed_frame_reveal > 0 && s_fixed_frame_total > 0 &&
-        s_aspect_num * 3 > s_aspect_den * 4) {
+        (int64_t)s_aspect_num * s_base_den > (int64_t)s_aspect_den * s_base_num) {
         const WsRect r = ws_fixed_frame_rect(ww, wh, s_aspect_num, s_aspect_den,
                                              s_fixed_frame_reveal, s_fixed_frame_total);
         *x = r.x; *y = r.y; *w = r.w; *h = r.h;
         return;
     }
-    letterbox_rect_aspect(ww, wh, 4, 3, x, y, w, h);
+    letterbox_rect_aspect(ww, wh, s_base_num, s_base_den, x, y, w, h);
 }
 
 static GLuint make_tex(GLenum internal, int w, int h, GLenum fmt, GLenum type) {
@@ -6505,6 +6664,7 @@ static int init_gpu_raster(void) {
      * widescreen game calls wide_configure + wide_set_target). */
     for (int i = 0; i < WIDE_MAX_SURF; i++) {
         s_wide_tex[i] = 0; s_wide_fbo[i] = 0; s_wide_base[i] = -1;
+        s_wide_viewed[i] = 0;
     }
     g_wide_w = 0; g_wide_off = 0; g_wide_cur = 0; g_wide_cur_base = 0;
 
@@ -6855,6 +7015,7 @@ void gl_renderer_shutdown(void) {
         ensure_cpu();
         /* The upload buffer belongs to this context: a lobby rematch
          * creates a new one, which must create its own. */
+        if (s_transition_prog && p_glDeleteProgram) p_glDeleteProgram(s_transition_prog);
         if (s_raw_pbo) p_glDeleteBuffers(1, &s_raw_pbo);
         SDL_GL_DeleteContext(s_ctx); s_ctx = NULL;
     }
@@ -6873,8 +7034,13 @@ void gl_renderer_shutdown(void) {
     s_depth24_skip_up = 0;
     rect_clear(&s_d24_skip_fb);
     hold_invalidate();
+    s_transition_prog = 0;
     s_hold_tex = 0;
     s_hold_fbo = 0;
+#ifdef PSX_SPEEDRUN
+    s_run_previous = 0;
+    s_run_pending = s_run_w = s_run_h = 0;
+#endif
     s_hold_tw = 0;
     s_hold_th = 0;
     post_aa_release();
@@ -7348,6 +7514,7 @@ static void wide_free_all(void) {
         if (s_wide_rb[i])  { p_glDeleteRenderbuffers(1, &s_wide_rb[i]); s_wide_rb[i] = 0; }
         s_wide_base[i] = -1;
         s_wide_as[i] = 0;
+        s_wide_viewed[i] = 0;
         wst_clear(i);
     }
     g_wide_cur = 0;
@@ -7442,6 +7609,7 @@ static void glb_wide_set_view(int enabled, int shift, int pad_left, int pad_righ
     view_shift = shift;
     view_pad_left = pad_left;
     view_pad_right = pad_right;
+    wide_note_viewed();
 }
 
 static void glb_wide_configure(int wide_w, int offset) {
@@ -7467,6 +7635,7 @@ static void glb_wide_set_target(int base_x) {
     flush_tex_batch();
     g_wide_cur = wide_fbo_for(base_x);
     g_wide_cur_base = base_x;
+    wide_note_viewed();
     s_cw_wide_ms += cw_ms() - t0;
 }
 
@@ -8726,12 +8895,12 @@ int gl_renderer_stereo_end(uint32_t eye, int keep) {
      * The transaction already journals/restores its wide band. Do not flatten
      * a real wider private view back into its canonical VRAM rectangle. */
     if(s_pass_kind==3 && s_local_pair_wide &&
-       (int64_t)s_aspect_num*3 > (int64_t)s_aspect_den*4 && g_wide_w>s_pass_w) {
+       (int64_t)s_aspect_num*s_base_den > (int64_t)s_aspect_den*s_base_num && g_wide_w>s_pass_w) {
         const GLuint wide=pass_wide_fbo_for(s_pass_x);
         if(wide){
             /* Same canonical-centre rule as ordinary wide presentation, but
              * restrict the splice to this transaction's journaled band. */
-            if(wide_center_is_canonical()) {
+            if(wide_surface_center_is_canonical(wide)) {
                 const int native_w=g_wide_w-2*g_wide_off,S=s_hr_scale;
                 if(native_w>0){
                     pass_blit(s_hr_fbo,wide,s_pass_x*S,s_pass_y*S,g_wide_off*S,s_pass_y*S,
@@ -9100,7 +9269,7 @@ static void local_pair_present_shared(int *lx, int *ly, int *lw, int *lh) {
     glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND);
     glViewport(0, 0, ww, wh);
     glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
-    letterbox_rect_aspect(ww, wh, 8, 3, lx, ly, lw, lh);
+    letterbox_rect_aspect(ww, wh, s_base_num * 2, s_base_den, lx, ly, lw, lh);
     for (int seat = 0; seat < 2; ++seat) {
         int start = seat ? *lw / 2 : 0;
         int width = seat ? *lw - *lw / 2 : *lw / 2;
@@ -9135,8 +9304,8 @@ static int stereo_present(int w, int h) {
     if (solo)
         letterbox_rect_aspect(ww, wh, p->tw[solo_eye], p->th[solo_eye], &lx, &ly, &lw, &lh);
     else
-        letterbox_rect_aspect(ww,wh,s_stereo_mode==2 && image_w<=w?8:s_aspect_num*2,
-                              s_stereo_mode==2 && image_w<=w?3:s_aspect_den,&lx,&ly,&lw,&lh);
+        letterbox_rect_aspect(ww,wh,s_stereo_mode==2 && image_w<=w?s_base_num*2:s_aspect_num*2,
+                              s_stereo_mode==2 && image_w<=w?s_base_den:s_aspect_den,&lx,&ly,&lw,&lh);
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST); glViewport(0, 0, ww, wh);
     glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
@@ -9382,10 +9551,15 @@ static void present_image_ring_gl_forget(void) {}  /* no ring in this build */
 /* Host overlays (OSD text, volume bar, rewind strip, savestate menu) are
  * rasterized by the emulation thread. A recorded present carries a copy taken
  * at record time; replay draws that copy (ov_* below), never the live ones. */
+#ifdef PSX_SPEEDRUN
+enum { OVERLAY_COUNT = 5 };
+#else
+enum { OVERLAY_COUNT = 4 };
+#endif
 static struct {
     int valid, needs_present;
-    const uint32_t *px[4];
-    int w[4], h[4];
+    const uint32_t *px[OVERLAY_COUNT];
+    int w[OVERLAY_COUNT], h[OVERLAY_COUNT];
     float slide;
 } s_rth_ov;
 static int ov_image(int i, const uint32_t **px, int *w, int *h) {
@@ -9397,6 +9571,9 @@ static int ov_image(int i, const uint32_t **px, int *w, int *h) {
     case 0: return host_osd_image(px, w, h);
     case 1: return host_osd_volume_image(px, w, h);
     case 2: return psx_rewind_overlay_image(px, w, h);
+#ifdef PSX_SPEEDRUN
+    case 4: return speedrun_badge_image(px, w, h);
+#endif
     default: return psx_host_menu_overlay_image(px, w, h);
     }
 }
@@ -9982,6 +10159,13 @@ static void gl_swap_with_osd(void) {
              * volume bar, rewind strip, save-state menu or overlay menu. The
              * title's HUD layer (psx_host_hud_draw) is part of the image. */
             const int cap_on = psx_capture_active();
+#ifdef PSX_SPEEDRUN
+            if (ov_image(4, &px, &ow, &oh) && px) {
+                int rect[4];
+                speedrun_badge_rect(ww, wh, ow, oh, rect);
+                gl_draw_osd_image(px, ow, oh, rect[2], rect[3], rect[0], rect[1], ww, wh);
+            }
+#endif
             if (!cap_on && ov_image(0, &px, &ow, &oh) && px)
                 gl_draw_osd_image(px, ow, oh, ow * ui, oh * ui,
                                   margin, margin, ww, wh);
@@ -10207,7 +10391,25 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
     /* The rasterized path already renders at the internal scale, so it has no
      * low-res source to reconstruct — keep the plain sample, unless the
      * internal image is larger than the output: then resolve its area. */
-    if (area && s_present_uSharp >= 0) {
+    /* FSR 1: EASU wherever the rendered image is smaller than the output on
+     * at least one axis and larger on neither (it is an upscaler; a downscale
+     * keeps the area resolve). Rendered content only -- v_flip=0 is an
+     * already-composed window image. */
+    int fsr = 0;
+    if (s_upscaler == GL_UPSCALER_FSR1 && v_flip && !area && s_present_uSharp >= 0 &&
+        lw > 0 && lh > 0 && w > 0 && h > 0) {
+        const int sw = w * (src_scale > 1 ? src_scale : 1);
+        const int sh = h * (src_scale > 1 ? src_scale : 1);
+        fsr = sw <= lw && sh <= lh && (sw < lw || sh < lh);
+    }
+    if (v_flip) s_fsr_easu_used = fsr;
+    if (fsr) s_fsr_easu_frames++;
+    if (fsr) {
+        const float ss = (float)(src_scale > 1 ? src_scale : 1);
+        p_glUniform1i(s_present_uSharp, 4);
+        if (s_present_uTexSize >= 0)
+            p_glUniform2f(s_present_uTexSize, tex_w * ss, tex_h * ss);
+    } else if (area && s_present_uSharp >= 0) {
         p_glUniform1i(s_present_uSharp, 3);
         if (s_present_uTexSize >= 0)
             p_glUniform2f(s_present_uTexSize, tex_w * (float)src_scale,
@@ -10304,7 +10506,76 @@ static void present_bezel(int ww, int wh, int lx, int ly, int lw, int lh) {
     p_glUseProgram(0);
 }
 
-int gl_renderer_present_hold_last(void) {
+/* Full-drawable effects sample the previous completed picture. The line
+ * offsets are stable per source row, independent of refresh rate. A live
+ * fade modulates the existing wide target without sampling it. */
+static const char *TRANSITION_FS =
+    "#version 330\n"
+    "in vec2 v_uv; out vec4 frag; uniform sampler2D u_tex;\n"
+    "uniform vec4 u_fx; uniform vec2 u_band;\n"
+    "void main(){\n"
+    "  if(u_band.x>0.){\n"
+    "    frag=vec4(0.,0.,0.,1.-u_fx.x); return;\n"
+    "  }\n"
+    "  vec2 q=v_uv-.5;\n"
+    "  vec3 c=texture(u_tex,.5+q/max(u_fx.z,1.)).rgb;\n"
+    "  float row=floor(v_uv.y*u_band.y);\n"
+    "  float speed=.78+.44*fract(52.982*fract(row*.06711056));\n"
+    "  float edge=u_fx.w*speed*1.5;\n"
+    "  float k=smoothstep(edge-.12,edge,v_uv.x);\n"
+    "  frag=vec4(mix(c,vec3(1.),u_fx.y)*u_fx.x*k,1.);\n"
+    "}\n";
+
+static void draw_transition(const PSXModWideTransition *fx, int x, int y, int w, int h,
+                            int lines, GLuint target) {
+    GLuint p = s_transition_prog;
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, target);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(x, y, w, h);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s_hold_image.tex);
+    p_glUseProgram(p);
+    p_glUniform1i(p_glGetUniformLocation(p,"u_tex"),0);
+    p_glUniform4f(p_glGetUniformLocation(p,"u_uv_rect"),0,1,1,0);
+    p_glUniform4f(p_glGetUniformLocation(p,"u_fx"),fx->gain,fx->white,fx->zoom,fx->wipe);
+    p_glUniform2f(p_glGetUniformLocation(p,"u_band"),target ? 1.f : 0.f,(float)lines);
+    if (target) {
+        glEnable(GL_BLEND);
+        p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+        p_glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
+    } else glDisable(GL_BLEND);
+    p_glBindVertexArray(s_present_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    p_glBindVertexArray(0);
+    p_glUseProgram(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_BLEND);
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+}
+
+static int transition_ready(void) {
+    if (s_ctx && !s_transition_prog)
+        s_transition_prog = build_program(PRESENT_VS, TRANSITION_FS);
+    return s_transition_prog && s_present_vao;
+}
+
+int gl_renderer_wide_fade(int y, int height, int gain, int apply) {
+    GL_RT_SYNC("wide_fade");
+    if (!g_wide_cur || !view_enabled || !transition_ready() ||
+        y < 0 || y >= VRAM_H || height <= 0 || height > VRAM_H - y) return 0;
+    if (apply && gain < 128) {
+        flush_flat_batch();
+        flush_tex_batch();
+        hiw_flush_queue();
+        PSXModWideTransition fx = {gain / 128.f, 0, 1, 0};
+        draw_transition(&fx, 0, y * s_out_scale, g_wide_w * s_out_scale,
+                        height * s_out_scale, height, g_wide_cur);
+    }
+    return 1;
+}
+
+static int present_held(const PSXModWideTransition *fx, int lines) {
     GL_RT_SYNC("present_hold_last");
     int ww = 0, wh = 0;
     int lx, ly, lw, lh;
@@ -10340,9 +10611,12 @@ int gl_renderer_present_hold_last(void) {
                 lx = 0;
             }
         }
-        /* v_flip=0: drawable capture is already screen-oriented. */
-        present_target_quad(s_hold_image.tex, s_hold_image.w, s_hold_image.h,
-                            0, 0, s_hold_image.w, s_hold_image.h, 0, lx, ly, lw, lh, 0, 0, 1);
+        if (fx) draw_transition(fx, lx, ly, lw, lh, lines, 0);
+        else {
+            /* v_flip=0: drawable capture is already screen-oriented. */
+            present_target_quad(s_hold_image.tex, s_hold_image.w, s_hold_image.h,
+                                0, 0, s_hold_image.w, s_hold_image.h, 0, lx, ly, lw, lh, 0, 0, 1);
+        }
     } else {
         if (s_hold_force_4_3)
             letterbox_pin_43(ww, wh, &lx, &ly, &lw, &lh);
@@ -10380,6 +10654,37 @@ static int presentation_display_unobstructed(void) {
         !s_rth_ov.px[2] && !s_rth_ov.px[3];
 }
 
+#ifdef PSX_SPEEDRUN
+/* Present the midpoint on the flip, then the unblended image on the next
+ * repeated VBlank. Use only native drawable captures before OSD. Never feed
+ * an interpolated image back into history, a card, VRAM or a replay. */
+static void speedrun_present(int flip, int ww, int wh) {
+    s_run_pending = 0;
+    if (!speedrun_interpolate() || ww < 1 || wh < 1 || s_hold_kind != HOLD_DRAWABLE ||
+        ww != s_hold_tw || wh != s_hold_th) {
+        s_run_w = s_run_h = 0;
+        return;
+    }
+    if (!s_run_previous) glGenTextures(1, &s_run_previous);
+    if (ww != s_run_w || wh != s_run_h) {
+        glBindTexture(GL_TEXTURE_2D, s_run_previous);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ww, wh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        s_run_w = ww;
+        s_run_h = wh;
+    } else if (flip) {
+        apply_psx_blend(0);
+        present_target_quad(s_run_previous, ww, wh, 0, 0, ww, wh, 0, 0, 0, ww, wh, 0, 0, 1);
+        glDisable(GL_BLEND);
+        s_run_pending = 1;
+    }
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_hold_fbo);
+    glBindTexture(GL_TEXTURE_2D, s_run_previous);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, ww, wh);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+}
+#endif
+
 static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
                               int force_4_3) {
     /* The crop a pass applies (transaction_begin), taken on the emulation
@@ -10407,6 +10712,9 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
         geometry_crop,&geometry_fbo,&geometry_tex,&geometry_scale);
     if (!s_native_surface_enabled && s_force_present_remaining <= 0 &&
         !geometry &&
+#ifdef PSX_SPEEDRUN
+        !s_run_pending &&
+#endif
         s_last_present_path == GL_PRES_VRAM &&
         s_last_dx == disp_x && s_last_dy == disp_y &&
         s_last_dw == w && s_last_dh == h &&
@@ -10479,6 +10787,10 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
     gpu_timeline_note(GTL_PRESENT, geometry?GTL_PATH_GEOMETRY:GTL_PATH_VRAM_FBO,
                       (uint32_t)disp_x | ((uint32_t)disp_y << 16));
     hold_capture_drawable();
+#ifdef PSX_SPEEDRUN
+    speedrun_present(!native_repeated && s_last_present_path == GL_PRES_VRAM &&
+                      s_last_dw == w && s_last_dh == h, ww, wh);
+#endif
     latency_ring_mark(LAT_SWAP_BEGIN);
     gl_swap_with_osd();
     latency_ring_mark(LAT_SWAP_END);
@@ -10494,7 +10806,8 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
     const int native_crop[4] = { disp_x, disp_y, w, h };
     if ((geometry || presentation_native_display_rate()) && presentation_display_unobstructed())
         presentation_display_arm(w, h, linear, force_4_3,
-                                 geometry ? geometry_crop : native_crop);
+                                 geometry ? geometry_crop : native_crop,
+                                 WS_SHUTTER_OPEN_FULL, 0, 0);
 }
 
 /* Native-wide fast path: authoritatively copy the canonical 4:3 framebuffer
@@ -10505,7 +10818,7 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
  * x-translated by the reveal offset. No-op when s_wide_fast is off (then the
  * mirror drew the full surface, as before). Shared by both present paths. */
 static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h) {
-    if (!wide_center_is_canonical() || g_wide_w <= 0) return;
+    if (!wide_surface_center_is_canonical(wide_fbo) || g_wide_w <= 0) return;
     int native_w = g_wide_w - 2 * g_wide_off;
     if (native_w <= 0) return;
     int S = s_out_scale;
@@ -10567,6 +10880,10 @@ static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h
                         bits, GL_NEAREST);
     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+}
+
+int gl_renderer_present_hold_last(void) {
+    return present_held(NULL, 0);
 }
 
 /* GPU-direct native-wide present: blit the displayed buffer's wide FBO straight
@@ -10661,7 +10978,7 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear,
                         0, disp_y, g_wide_w, disp_h, linear, lx, ly, lw, lh, 1, 1, s_out_scale);
     postfx_note_source(fbo, tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
                       0, disp_y, g_wide_w, disp_h);
-    if (!s_hiw && wide_center_is_canonical() && g_wide_w > 2 * g_wide_off)
+    if (!s_hiw && wide_surface_center_is_canonical(fbo) && g_wide_w > 2 * g_wide_off)
         postfx_note_center(s_hr_fbo, s_hr_tex, present_alloc_extent(VRAM_W, s_hr_scale),
                            present_alloc_extent(VRAM_H, s_hr_scale), disp_x, disp_y,
                            g_wide_w - 2 * g_wide_off, disp_h, g_wide_off, g_wide_w);
@@ -10684,7 +11001,9 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear,
     coh_record(GL_COH_PRESENT, 0, disp_y, g_wide_w - 1, disp_y + disp_h - 1);
     if (wide_extras && presentation_display_unobstructed()) {
         const int crop[4] = {0, disp_y, g_wide_w, disp_h};
-        presentation_display_arm(g_wide_w, disp_h, linear, 0, crop);
+        /* The in-between images redraw this wide view: same side shutters. */
+        presentation_display_arm(g_wide_w, disp_h, linear, 0, crop,
+                                 shutter, g_wide_off, g_wide_w);
     }
     return 1;
 }
@@ -11060,18 +11379,19 @@ static int dyn_apply(int snew) {
      *    margins need preserving. Explicit backgrounds and shifted views own
      *    their centre pixels too; preserve their full composite. */
     if (g_wide_w > 0) {
-        int cols[2][2], nc = 0;
-        int native_w = g_wide_w - 2 * g_wide_off;
-        if (wide_center_is_canonical() && native_w > 0 && g_wide_off > 0) {
-            cols[0][0] = 0;                     cols[0][1] = g_wide_off;
-            cols[1][0] = g_wide_off + native_w; cols[1][1] = g_wide_w;
-            nc = 2;
-        } else {
-            cols[0][0] = 0; cols[0][1] = g_wide_w;
-            nc = 1;
-        }
+        const int native_w = g_wide_w - 2 * g_wide_off;
         for (int i = 0; i < WIDE_MAX_SURF; i++) {
             if (!s_wide_fbo[i]) continue;
+            int cols[2][2], nc = 0;
+            if (wide_surface_center_is_canonical(s_wide_fbo[i]) &&
+                native_w > 0 && g_wide_off > 0) {
+                cols[0][0] = 0;                     cols[0][1] = g_wide_off;
+                cols[1][0] = g_wide_off + native_w; cols[1][1] = g_wide_w;
+                nc = 2;
+            } else {
+                cols[0][0] = 0; cols[0][1] = g_wide_w;
+                nc = 1;
+            }
             int y0 = s_dyn_wide_y0[i], y1 = s_dyn_wide_y1[i];
             if (y1 <= y0) { y0 = 0; y1 = VRAM_H; }
             /* Reallocated at the new level (s_wide_as): the same rows and
@@ -11269,6 +11589,17 @@ int gl_renderer_present_wide_fbo_shutter(int disp_x, int disp_y, int disp_h, int
     return r;
 }
 
+int gl_renderer_present_wide_transition(int x, int y, int h, int linear,
+                                        uint32_t shutter, const PSXModWideTransition *fx) {
+    GL_RT_SYNC("wide_transition");
+    if (s_hold_kind != HOLD_DRAWABLE || !transition_ready())
+        return gl_renderer_present_wide_fbo_shutter(x, y, h, linear, shutter);
+    gpu_fmv_hd_reset_tracking();
+    int result = present_held(fx, h);
+    dyn_after_present();
+    return result;
+}
+
 int gl_renderer_present_wide_fbo(int disp_x, int disp_y, int disp_h, int linear) {
     return gl_renderer_present_wide_fbo_shutter(disp_x, disp_y, disp_h, linear,
                                                 WS_SHUTTER_OPEN_FULL);
@@ -11446,14 +11777,14 @@ typedef struct RthOvHdr {
     uint64_t latency_frame,guest_cycle;
     GeometryTiming geometry_timing;
     uint64_t present_deadline, record_ns;
-    int32_t needs_present, has, w[4], h[4];
+    int32_t needs_present, has, w[OVERLAY_COUNT], h[OVERLAY_COUNT];
     float   slide;
     int32_t args[8], nargs;
 } RthOvHdr;
 
 static int rth_record_present(uint16_t op, int n, const int32_t *v) {
-    const uint32_t *px[4] = { NULL, NULL, NULL, NULL };
-    int w[4] = { 0 }, h[4] = { 0 };
+    const uint32_t *px[OVERLAY_COUNT] = { NULL };
+    int w[OVERLAY_COUNT] = { 0 }, h[OVERLAY_COUNT] = { 0 };
     RthOvHdr hd;
     memset(&hd, 0, sizeof hd);
     hd.latency_frame=latency_ring_current_frame();
@@ -11464,7 +11795,7 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
     hd.record_ns = s_present_deadline_record ? rt_now_ns() : 0;
     s_present_deadline_record = 0;
     hd.needs_present = host_osd_needs_present();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < OVERLAY_COUNT; i++) {
         if (ov_image(i, &px[i], &w[i], &h[i]) && px[i] && w[i] > 0 && h[i] > 0) {
             hd.has |= 1 << i; hd.w[i] = w[i]; hd.h[i] = h[i];
         }
@@ -11473,13 +11804,13 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
     hd.nargs = n;
     for (int i = 0; i < n && i < 8; i++) hd.args[i] = v[i];
     size_t bytes = sizeof hd;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < OVERLAY_COUNT; i++)
         if (hd.has & (1 << i)) bytes += (size_t)hd.w[i] * hd.h[i] * 4u;
     uint8_t *p = (uint8_t *)rt_cmd_begin(op, 0, (uint32_t)bytes);
     if (!p) return 0;
     memcpy(p, &hd, sizeof hd);
     uint8_t *q = p + sizeof hd;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < OVERLAY_COUNT; i++)
         if (hd.has & (1 << i)) {
             size_t n4 = (size_t)hd.w[i] * hd.h[i] * 4u;
             memcpy(q, px[i], n4);
@@ -11523,7 +11854,7 @@ static void rth_present_payload(uint16_t op, const uint8_t *p) {
     s_rth_ov.valid = 1;
     s_rth_ov.needs_present = hd.needs_present;
     s_rth_ov.slide = hd.slide;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < OVERLAY_COUNT; i++)
         if (hd.has & (1 << i)) {
             s_rth_ov.px[i] = (const uint32_t *)q;
             s_rth_ov.w[i] = hd.w[i];

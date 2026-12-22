@@ -79,7 +79,7 @@ static std::map<std::string,std::string> player_settings_baseline(bool fast_boot
     values["video.supersample_disable_at_lines"]=player_setting_text(g_video_ss_disable_at_lines);
     values["video.geometry_correction"]=player_setting_flag(g_video_geometry_correction!=0);
     values["video.perspective_texturing"]=player_setting_flag(g_video_perspective_texturing!=0);
-    values["video.internal_resolution"]="4x";
+    values["video.internal_resolution"]=psx_ir_id_for(PSX_HOST_ENH_RESOLUTION_DEFAULT);
     static const char* const kScreens[]={"raw","crt","composite","trinitron"};
     values["video.crt_filter"]=g_title_look.screen_kind>=0 && g_title_look.screen_kind<=3 ? kScreens[g_title_look.screen_kind] : "raw";
     values["video.scanlines"]=player_setting_flag(g_title_look.scanlines!=0);
@@ -90,6 +90,8 @@ static std::map<std::string,std::string> player_settings_baseline(bool fast_boot
                                       g_title_look.texture_filter==PSX_TEXTURE_FILTER_XBR ? "xbr" : "nearest";
     static const char* const kMovies[]={"nearest","bilinear","sharp","bicubic"};
     values["video.fmv_filter"]=g_title_look.fmv_filter>=0 && g_title_look.fmv_filter<=3 ? kMovies[g_title_look.fmv_filter] : "nearest";
+    values["video.upscaler"]=g_title_look.upscaler==1 ? "fsr1" : "off";
+    values["video.fsr_sharpness"]=player_setting_text(g_title_look.fsr_sharpness_pct);
     values["audio.spu_hq"]=player_setting_flag(g_title_look.spu_hq!=0);
     values["video.rewind"]="false";
     values["video.rewind_depth"]=player_setting_text(PSX_HOST_ENH_REWIND_DEPTH_DEFAULT);

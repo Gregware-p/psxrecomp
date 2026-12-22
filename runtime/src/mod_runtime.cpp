@@ -78,11 +78,11 @@ extern "C" const char* host_launch_timing_stage_name(uint32_t stage) {
 static PSXModDiscRequestProvider g_disc_request_provider;
 static const PSXRecompV4::ModResolution::Plugin* g_disc_request_owner;
 
-extern "C" uint8_t psx_read_byte(uint32_t addr);
+extern "C" uint8_t psx_host_read_byte(uint32_t addr);
 extern "C" void psx_write_byte(uint32_t addr, uint8_t value);
-extern "C" uint16_t psx_read_half(uint32_t addr);
+extern "C" uint16_t psx_host_read_half(uint32_t addr);
 extern "C" void psx_write_half(uint32_t addr, uint16_t value);
-extern "C" uint32_t psx_read_word(uint32_t addr);
+extern "C" uint32_t psx_host_read_word(uint32_t addr);
 extern "C" void psx_write_word(uint32_t addr, uint32_t value);
 extern "C" uint32_t psx_mod_memory_alloc(uint32_t size, uint32_t alignment);
 extern "C" uint32_t psx_mod_gpu_dma_memory_alloc(uint32_t size,
@@ -629,7 +629,7 @@ bool apply_main_plan(RuntimeMods& s,bool restoring) {
         if(w.target!=ModPatchTarget::MainExe)continue;
         for(size_t i=0;i<w.expected.size();++i) {
             const uint32_t address=(uint32_t)w.location+(uint32_t)i;
-            const uint8_t expected=restoring?psx_read_byte(address):w.expected[i];
+            const uint8_t expected=restoring?psx_host_read_byte(address):w.expected[i];
             const auto inserted=bytes.emplace(address,Byte{expected,expected});
             if(!inserted.second&&inserted.first->second.expected!=expected)return false;
         }
@@ -672,7 +672,7 @@ bool apply_main_plan(RuntimeMods& s,bool restoring) {
     engine.begin=[](void*){return 1;};
     engine.read=[](void*,const char* space,uint64_t a,uint8_t* out,size_t n){
         if(std::strcmp(space,"ram")||a>UINT32_MAX||n>UINT32_MAX-a)return 0;
-        for(size_t i=0;i<n;++i)out[i]=psx_read_byte((uint32_t)(a+i));return 1;
+        for(size_t i=0;i<n;++i)out[i]=psx_host_read_byte((uint32_t)(a+i));return 1;
     };
     engine.write=[](void*,const char* space,uint64_t a,const uint8_t* in,size_t n){
         if(std::strcmp(space,"ram")||a>UINT32_MAX||n>UINT32_MAX-a)return 0;
@@ -711,7 +711,7 @@ bool restored_main_matches_plan(const RuntimeMods& s, uint32_t& failed_at) {
         for (size_t i = 0; i < write.expected.size(); ++i) {
             const uint32_t address =
                 (uint32_t)write.location + (uint32_t)i;
-            const uint8_t observed = psx_read_byte(address);
+            const uint8_t observed = psx_host_read_byte(address);
             if (observed == write.expected[i]) continue;
             const auto replacement = desired.find(address);
             if (replacement != desired.end() &&
@@ -1210,17 +1210,32 @@ void copy_text(char* out, size_t capacity, const std::string& value) {
     std::snprintf(out, capacity, "%s", value.c_str());
 }
 
+// Mirror feature visibility in the launcher inventory. Keep user-installed
+// packages manageable and leave the resolver's full catalog intact.
+bool provider_package_visible(const ModPackage* package) {
+    return package && (package->origin != ModPackageOrigin::Bundled ||
+        package->features.empty() ||
+        std::any_of(package->features.begin(), package->features.end(),
+                    [](const ModFeature& feature) { return !feature.hidden; }));
+}
+
 int provider_package_count(void*) {
-    return (int)state().manager.packages().size();
+    int count = 0;
+    for (const auto& item : state().manager.packages())
+        if (provider_package_visible(selected_package(item.first))) ++count;
+    return count;
 }
 
 int provider_package_get(void*, int index, RecompLauncherCModPackage* out) {
     if (!out || index < 0) return 0;
-    const auto& packages = state().manager.packages();
-    if ((size_t)index >= packages.size()) return 0;
-    auto item = packages.begin();
-    std::advance(item, index);
-    const ModPackage* package = selected_package(item->first);
+    const ModPackage* package = nullptr;
+    for (const auto& item : state().manager.packages()) {
+        const auto* candidate = selected_package(item.first);
+        if (provider_package_visible(candidate) && index-- == 0) {
+            package = candidate;
+            break;
+        }
+    }
     if (!package) return 0;
     std::memset(out, 0, sizeof(*out));
     copy_text(out->id, sizeof(out->id), package->id);
@@ -1746,8 +1761,12 @@ RecompLauncherCModProvider provider = {
     provider_choice_get,
     provider_version_count,
     provider_version_get,
+#ifdef PSX_SPEEDRUN
+    nullptr, nullptr,
+#else
     provider_install,
     provider_remove,
+#endif
     provider_enable,
     provider_select,
     provider_set_option,
@@ -3231,6 +3250,9 @@ const RecompLauncherCModProvider* mod_runtime_launcher_provider() {
 }
 
 void mod_runtime_set_hide_hidden_features(bool hide) {
+#ifdef PSX_SPEEDRUN
+    hide = true;
+#endif
     provider.hide_hidden_features = hide ? 1 : 0;
 }
 #endif
@@ -3563,6 +3585,19 @@ static std::filesystem::path mounted_disc_path(const PSXRecompV4::RuntimeMods& s
     return s.effective_disc_path.empty() ? s.disc_path : s.effective_disc_path;
 }
 
+std::string PSXRecompV4::mod_runtime_mounted_disc_digest() {
+    const auto& s = state();
+    if (s.disc_sha256.empty() || s.disc_path.empty()) return {};
+    const auto mount = mounted_disc_path(s);
+    const auto& expected = s.effective_disc_path.empty() ? s.disc_path : s.effective_disc_path;
+    std::error_code ec;
+    // Another roster member may have exactly the same directory layout.
+    // Never attach the boot digest to an unverified replacement mount.
+    if (mount.empty() || (mount != expected && !std::filesystem::equivalent(mount, expected, ec)))
+        return {};
+    return s.disc_sha256;
+}
+
 extern "C" int psx_mod_replace_disc_file(const char* path, const void* bytes,
                                          uint32_t size, uint32_t* first_lba) {
     using namespace PSXRecompV4;
@@ -3650,6 +3685,32 @@ extern "C" int psx_mod_read_disc_file(const char* path, void* buffer,
         }
         if (g_progress_hook) g_progress_hook();
         *size = bytes;
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int psx_mod_read_disc_file_span(const char* path, uint32_t lba,
+                                             void* buffer, uint32_t bytes) {
+    using namespace PSXRecompV4;
+    if (!path || !*path || !buffer || !bytes || bytes % 2048u) return 0;
+    try {
+        const auto mount = mounted_disc_path(state());
+        if (mount.empty()) return 0;
+        PS1::ISOReader fresh;
+        auto* reader = mod_disc_read_reader(mount.string(), fresh);
+        uint32_t first = 0, size = 0;
+        bool directory = false;
+        if (!reader || !find_effective_file(*reader, path, first, size, directory) ||
+            directory || lba < first || uint64_t(lba - first) * 2048u + bytes > size ||
+            uint64_t(lba) + bytes / 2048u - 1u > UINT32_MAX) return 0;
+
+        auto* out = static_cast<uint8_t*>(buffer);
+        for (uint32_t offset = 0; offset < bytes; offset += 2048u) {
+            if (g_progress_hook && !(offset % (1024u * 1024u))) g_progress_hook();
+            if (!read_effective_user_sector(*reader, lba + offset / 2048u, out + offset))
+                return 0;
+        }
+        if (g_progress_hook) g_progress_hook();
         return 1;
     } catch (...) { return 0; }
 }
@@ -3743,6 +3804,8 @@ extern "C" void mod_runtime_activate_plugins(void) {
     gpu_ws_set_native_scene_predicate(nullptr);
     gpu_ws_set_shutter_open(65536u);
     gpu_ws_set_fixed_frame(0);
+    gpu_ws_set_view_reveal(0, 0, 0);
+    gpu_ws_set_edge_stretch(0);
     psx_ram_reset_size_request();
     psx_mod_clear_function_replacements();
     gpu_hd_textures_shutdown();
@@ -4101,7 +4164,7 @@ static void ho_drop_byte(uint32_t, uint8_t) {}
 
 extern "C" uint8_t psx_mod_read_byte(uint32_t address) {
     if (psx_mod_host_output_scope()) return ho_peek_byte(address);
-    return psx_read_byte(address);
+    return psx_host_read_byte(address);
 }
 
 extern "C" int psx_mod_current_resource_bytes(const char* resource_id,
@@ -4133,7 +4196,7 @@ extern "C" void psx_mod_write_byte(uint32_t address, uint8_t value) {
 
 extern "C" uint16_t psx_mod_read_half(uint32_t address) {
     if (psx_mod_host_output_scope()) return ho_peek_half(address);
-    return psx_read_half(address);
+    return psx_host_read_half(address);
 }
 
 static bool mod_host_output_write_blocked(void);
@@ -4144,7 +4207,7 @@ extern "C" void psx_mod_write_half(uint32_t address, uint16_t value) {
 
 extern "C" uint32_t psx_mod_read_word(uint32_t address) {
     if (psx_mod_host_output_scope()) return ho_peek_word(address);
-    return psx_read_word(address);
+    return psx_host_read_word(address);
 }
 
 static bool mod_host_output_write_blocked(void);
@@ -4235,6 +4298,16 @@ extern "C" int32_t psx_mod_widescreen_view_x_margin(void) {
 }
 extern "C" void psx_mod_set_widescreen_view_anchor(int enabled, int32_t shift) {
     gpu_ws_set_manual_view_anchor(enabled, shift);
+}
+extern "C" void psx_mod_set_widescreen_edge_stretch(int enabled) {
+    gpu_ws_set_edge_stretch(enabled);
+}
+extern "C" void psx_mod_set_widescreen_view_reveal(int enabled, int32_t avail_left,
+                                                   int32_t avail_right) {
+    gpu_ws_set_view_reveal(enabled, avail_left, avail_right);
+}
+extern "C" int psx_mod_widescreen_view_reveal(int32_t *avail_left, int32_t *avail_right) {
+    return gpu_ws_view_reveal(avail_left, avail_right);
 }
 extern "C" void psx_mod_set_widescreen_shutter(uint32_t open_q16) {
     gpu_ws_set_shutter_open(open_q16);

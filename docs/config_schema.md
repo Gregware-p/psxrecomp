@@ -358,6 +358,30 @@ consumer_expected = "0x14200049"
 - Identity at 4:3; while widened only the X-sign bit of each AND changes. See
   `docs/WIDESCREEN.md`.
 
+### Camera-relative screen-X windows
+
+```toml
+[[widescreen.cull.window]]
+# lower site, lower test, lower branch, upper test, upper branch
+addresses = ["0x800A3858", "0x800A385C", "0x800A3860", "0x800A3864", "0x800A3868"]
+expected  = ["0x2482FEB0", "0x0043102A", "0x1040003B", "0x0064102A", "0x10400039"]
+```
+
+- Exactly five `addresses` and `expected` words, in the order shown:
+  `addiu LO, CAM, -W` ; `slt T, LO, X` ; `beq T, zero` ; `slt T, X, CAM` ;
+  `beq T, zero`. The loader checks the register chain and refuses any other
+  shape.
+- The lower test and branch directly follow the lower site; the upper test is
+  the lower branch's delay slot or the instruction after it; the upper branch
+  directly follows the upper test. Word-aligned, one segment, no address
+  shared with another window, at most 64 windows.
+- While widened the lower site computes `CAM - W - m` and the upper test
+  `X < CAM + m`; identity at 4:3.
+- All five words are the identity: a main-EXE mismatch fails the build; an
+  overlay or dirty-RAM variant with any other word in any slot stays vanilla.
+- Enters the overlay-cache identity only when non-empty. Regenerate
+  main/overlay native code after changing the list. See `docs/WIDESCREEN.md`.
+
 Prefer an aspect-derived cone over `keep` when the original predicate is a
 camera-frustum test. `keep` has no queue policy and is appropriate only for a
 separately proven binary verdict.
@@ -842,6 +866,13 @@ auto_skip_fmv = false     # legacy Settings/runtime default
 offer_skip_fmv = true     # false when the game exposes this through Mods
 ```
 
+The launcher and in-game menu offer OpenGL and, with `offer_vulkan`, Vulkan;
+the software renderer is not a player choice. It stays a developer choice
+(`renderer = "software"` here, or `--renderer software`), and the runtime still
+falls back to it when the hardware renderer cannot start. A `settings.toml`
+`renderer = "software"` saved by an older launcher runs OpenGL, with one
+`psxrecomp:` line on stdout (`runtime/include/psx_renderer_choices.h`).
+
 `renderer = "vulkan"` remains an experimental runtime choice and still requires
 a build compiled with Vulkan support. `offer_vulkan` controls launcher
 visibility only; it defaults to false so game projects must explicitly expose
@@ -860,7 +891,7 @@ A setting left unset keeps the title's value. These are settings, not mods.
 |---|---|
 | `[video] internal_resolution` | Internal resolution (Display; Game default, 1x..32x, 4x when none is saved) |
 | `[video] crt_filter` (screen model), `scanlines`, `scanline_strength` | Display / CRT filter |
-| `[video] antialiasing` (linear present), `texture_filtering`, `fmv_filter` | Display / Image filtering |
+| `[video] antialiasing` (linear present), `texture_filtering`, `fmv_filter`, `upscaler`, `fsr_sharpness` | Display / Image filtering |
 | `[video] dynamic_resolution`, `dynamic_resolution_min`, `match_display_max_lines`, `supersample`, `supersample_disable_at_lines` | Display / Automatic resolution |
 | `[video] antialiasing_mode`, `bloom`, `post_shader` (post-processing) | Display |
 | `[audio] spu_hq` | Enhanced audio (General) |
@@ -1170,6 +1201,23 @@ surface colour basis, so it composes with `accurate_blending`. OpenGL only;
 the software and Vulkan renderers do not dither. `PSX_DITHERING=0|1|2`
 overrides it for one run and the `dithering` TCP command switches it live.
 
+### Upscaler (`upscaler`, `fsr_sharpness`)
+
+```toml
+[video]
+upscaler      = "off"   # off (default) | fsr1
+fsr_sharpness = 90      # 0..100, RCAS strength while fsr1 (100 strongest)
+```
+
+`fsr1` runs AMD FidelityFX Super Resolution 1 (EASU upscale, then RCAS
+sharpening) on the OpenGL present whenever the rendered image is smaller than
+the window; at or above the window size nothing changes. Presentation only.
+Players choose it under Display / Image filtering (`video.upscaler`,
+`video.fsr_sharpness` in `settings.toml`); the sharpness applies with the
+player's own FSR 1 choice, and Game default keeps the title's pair.
+`PSX_UPSCALER=off|fsr1` and `PSX_FSR_SHARPNESS` override them for one run;
+the `upscaler` TCP command switches them live. See docs/POST_EFFECTS.md.
+
 ### Texture filtering (`texture_filtering`)
 
 ```toml
@@ -1322,6 +1370,15 @@ that reads Select combinations itself, such as a soft-reset chord, sets
 unbound, and the launcher's reset to default leaves them unbound. A binding the
 player saves in `settings.toml [hotkeys]` still wins, and a title's
 `direct_shortcut` keeps its one-button default.
+
+`game.toml [controller] special_devices` lists the special controller devices
+the title offers its players: any of `"mouse"` (PS1 Mouse), `"guncon"`,
+`"negcon"` and `"jogcon"` (a steering wheel presents a JogCon). Default: none,
+so only the standard pads (digital pad, DualShock) are offered. A device not
+listed is not a launcher or in-game Type, its settings are not listed, and a
+saved `settings.toml` choice of it falls back to the seat's standard pad.
+An unknown name, or a `p1_device`/`p2_device` default naming an unlisted
+device, is a config error. Details: `docs/NATIVE_PERIPHERALS.md`.
 
 A title that computes vibration but cannot send it over SIO to the presented
 pad (a NeGcon has no motors) can call `psx_mod_set_host_rumble(player, small,

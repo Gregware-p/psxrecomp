@@ -48,6 +48,9 @@ int iso_read_cdda_sector(void *h,uint32_t lba,uint8_t *p,int n) {return iso_read
 int iso_read_cdda_subq(void *h,uint32_t lba,uint8_t *p,int n,int *valid) {return iso_read_subq(h,lba,p,n,valid);}
 void savestate_set_disc_scope(int disc) {(void)disc;}
 
+/* CDFA (tag + XA output resampler) follows CDF9 on the snapshot wire. */
+#define CDROM_SNAP_CDFA_BYTES 17u
+
 #define CHECK(c) do { if (!(c)) { \
     fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 
@@ -189,10 +192,28 @@ static void snapshot_keeps_the_pickup(void) {
     CHECK(drive_head_lba == 8002 && drive_paused);
 
     /* An impossible pause flag is rejected before the controller changes. */
-    wire[size - 1] = 2;
+    wire[size - 1 - CDROM_SNAP_CDFA_BYTES] = 2;
     CHECK(!cdrom_snapshot_validate(wire, size));
-    wire[size - 1] = 1;
+    wire[size - 1 - CDROM_SNAP_CDFA_BYTES] = 1;
 
+    free(wire);
+}
+
+/* SetLoc accepts 00:00:00, so a seek into the pregap leaves the pickup below
+ * LBA 0; the machine's own state must still load. */
+static void snapshot_keeps_a_pregap_pickup(void) {
+    setup(); set_mode(0x80);
+    setloc(-150); command(0x15); ack(); wait_complete(); ack();  /* SeekL */
+    CHECK(drive_head_lba == -150);
+    const uint32_t size = cdrom_snapshot_bytes();
+    uint8_t *wire = malloc(size);
+    CHECK(wire != NULL);
+    cdrom_snapshot_write(wire);
+    CHECK(cdrom_snapshot_validate(wire, size));
+
+    setup();
+    CHECK(cdrom_snapshot_read(wire, size));
+    CHECK(drive_head_lba == -150);
     free(wire);
 }
 
@@ -202,6 +223,7 @@ int main(void) {
     motor_off_and_standby();
     init_resets_the_pickup();
     snapshot_keeps_the_pickup();
+    snapshot_keeps_a_pregap_pickup();
     if (failures) { fprintf(stderr, "FAILED (%d)\n", failures); return 1; }
     puts("PASS: CD read seek time follows Beetle CalcSeekTime");
     return 0;

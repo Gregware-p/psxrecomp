@@ -24,6 +24,9 @@
 #include "video_telemetry.h"
 #include "gpu_sw_renderer.h"
 #include "host_osd.h"
+#ifdef PSX_SPEEDRUN
+#include "speedrun.h"
+#endif
 #include "psx_savestate_menu.h"
 #include "psx_host_menu.h"
 #include "psx_rewind.h"
@@ -48,6 +51,7 @@ void vk_renderer_present_blank(void){}
 void vk_renderer_sync_cpu(void){}
 void vk_renderer_restage_vram_after_savestate(void){}
 void vk_renderer_set_present_mode(int m){(void)m;}
+void vk_renderer_set_base_aspect(int n,int d){(void)n;(void)d;}
 void vk_renderer_set_display_aspect(int n,int d){(void)n;(void)d;}
 void vk_renderer_set_refresh_hz(double hz){(void)hz;}
 int  vk_renderer_last_present_generated(void){return 0;}
@@ -89,7 +93,14 @@ uint64_t g_diag_vk_tex_flushes_total;
 #define VRAM_H PSX_GPU_VRAM_HEIGHT
 
 static int s_aspect_num = 4, s_aspect_den = 3;
+static int s_base_num = 4, s_base_den = 3;
 
+void vk_renderer_set_base_aspect(int num, int den) {
+    if (num <= 0 || den <= 0 || (s_base_num == num && s_base_den == den)) return;
+    vk_geometry_invalidate();
+    s_base_num = num;
+    s_base_den = den;
+}
 void vk_renderer_set_display_aspect(int num, int den) {
     if (num <= 0 || den <= 0) { num = 4; den = 3; }
     if (num != s_aspect_num || den != s_aspect_den) vk_geometry_invalidate();
@@ -2539,8 +2550,9 @@ static void vk_osd_copy_rect(VkCommandBuffer cb, VkImage sc,
     if (x + dw > (int)s_sc_extent.width) dw = (int)s_sc_extent.width - x;
     if (y + dh > (int)s_sc_extent.height) dh = (int)s_sc_extent.height - y;
     if (dw < 1 || dh < 1) return;
-    memcpy((uint8_t *)s_osd_map + (size_t)buf_off, px,
-           (size_t)w * (size_t)h * 4u);
+    if ((const void *)px != (uint8_t *)s_osd_map + (size_t)buf_off)
+        memcpy((uint8_t *)s_osd_map + (size_t)buf_off, px,
+               (size_t)w * (size_t)h * 4u);
     VkBufferImageCopy bc = {0};
     bc.bufferOffset = buf_off;
     bc.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2564,7 +2576,16 @@ static void vk_osd_blit(VkCommandBuffer cb, VkImage sc) {
     const int have_rw = psx_rewind_overlay_image(&rw_px, &rw, &rh) && rw_px;
     const int have_ssm =
         psx_host_menu_overlay_image(&ssm_px, &sw, &sh) && ssm_px;
-    if (!have_text && !have_vol && !have_rw && !have_ssm) {
+    VkDeviceSize badge_bytes = 0;
+#ifdef PSX_SPEEDRUN
+    int bw, bh, rect[4];
+    const uint32_t *badge;
+    if (speedrun_badge_image(&badge, &bw, &bh)) {
+        speedrun_badge_rect((int)s_sc_extent.width, (int)s_sc_extent.height, bw, bh, rect);
+        badge_bytes = (VkDeviceSize)rect[2] * rect[3] * 4u;
+    }
+#endif
+    if (!have_text && !have_vol && !have_rw && !have_ssm && !badge_bytes) {
         host_osd_present_done();
         return;
     }
@@ -2582,7 +2603,7 @@ static void vk_osd_blit(VkCommandBuffer cb, VkImage sc) {
         have_rw ? (VkDeviceSize)rw * (VkDeviceSize)rh * 4u : 0;
     VkDeviceSize ssm_bytes =
         have_ssm ? (VkDeviceSize)sw * (VkDeviceSize)sh * 4u : 0;
-    VkDeviceSize bytes = text_bytes + vol_bytes + rw_bytes + ssm_bytes;
+    VkDeviceSize bytes = text_bytes + vol_bytes + rw_bytes + ssm_bytes + badge_bytes;
     if (bytes > s_osd_cap) {
         p_vkQueueWaitIdle(s_queue);
         osd_staging_free();
@@ -2594,6 +2615,16 @@ static void vk_osd_blit(VkCommandBuffer cb, VkImage sc) {
     }
     const int margin = 8;
     VkDeviceSize off = 0;
+#ifdef PSX_SPEEDRUN
+    if (badge_bytes) {
+        uint32_t *dst = (uint32_t *)s_osd_map;
+        for (int j = 0; j < rect[3]; j++)
+            for (int i = 0; i < rect[2]; i++)
+                dst[j*rect[2]+i] = badge[(j*bh/rect[3])*bw + i*bw/rect[2]];
+        vk_osd_copy_rect(cb, sc, dst, rect[2], rect[3], rect[0], rect[1], off);
+        off += badge_bytes;
+    }
+#endif
     if (have_text) {
         vk_osd_copy_rect(cb, sc, text_px, tw, th, margin, margin, off);
         off += text_bytes;
@@ -3107,8 +3138,8 @@ int vk_renderer_present_vram(int disp_x, int disp_y, int w, int h,
 
     int S = s_scale;
     VkOffset3D dst[2];
-    s_perf_cur.aspect_num = force_4_3 ? 4 : s_aspect_num;
-    s_perf_cur.aspect_den = force_4_3 ? 3 : s_aspect_den;
+    s_perf_cur.aspect_num = force_4_3 ? s_base_num : s_aspect_num;
+    s_perf_cur.aspect_den = force_4_3 ? s_base_den : s_aspect_den;
     letterbox((int)s_sc_extent.width, (int)s_sc_extent.height,
               s_perf_cur.aspect_num, s_perf_cur.aspect_den, dst);
 
@@ -3242,7 +3273,7 @@ void vk_renderer_present_cpu(const uint32_t *pixels, int src_w, int src_h,
     sc_clear_black(cb, sc);
 
     VkOffset3D dst[2];
-    letterbox((int)s_sc_extent.width, (int)s_sc_extent.height, force_4_3 ? 4 : s_aspect_num, force_4_3 ? 3 : s_aspect_den, dst);
+    letterbox((int)s_sc_extent.width, (int)s_sc_extent.height, force_4_3 ? s_base_num : s_aspect_num, force_4_3 ? s_base_den : s_aspect_den, dst);
     /* Short GP1(07h) bands: letterbox inside the 4:3 rect (see GL present). */
     if (src_h > 0 && src_h < 240) {
         int box_h = dst[1].y - dst[0].y;
@@ -3287,11 +3318,9 @@ int vk_renderer_present_wide(int disp_x, int disp_y, int disp_h, int linear) {
     if (!acquire_present(&sc, &cb, &idx, &fr)) return 1;  /* frame skipped/recreated */
 
     int S = s_scale;
-    int native_w = s_wide_w - 2 * s_wide_offset;
-    if (native_w <= 0) native_w = s_wide_w;
     VkOffset3D dst[2];
     letterbox((int)s_sc_extent.width, (int)s_sc_extent.height,
-              4 * s_wide_w, 3 * native_w, dst);
+              s_aspect_num, s_aspect_den, dst);
 
     /* Opaque shader present first (see pp_draw); blit only as the fallback. */
     img_to(cb, s_wide_img[i], &s_wide_layout[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -5404,8 +5433,8 @@ int vk_renderer_present_geometry_extra(uint64_t version) {
     VkImage sc; VkCommandBuffer cb; uint32_t idx, fr;
     if (!acquire_present(&sc, &cb, &idx, &fr)) return 0;
     VkOffset3D dst[2];
-    s_perf_cur.aspect_num = s_ex_force43 ? 4 : s_aspect_num;
-    s_perf_cur.aspect_den = s_ex_force43 ? 3 : s_aspect_den;
+    s_perf_cur.aspect_num = s_ex_force43 ? s_base_num : s_aspect_num;
+    s_perf_cur.aspect_den = s_ex_force43 ? s_base_den : s_aspect_den;
     letterbox((int)s_sc_extent.width, (int)s_sc_extent.height,
               s_perf_cur.aspect_num, s_perf_cur.aspect_den, dst);
     VkGeometryImage *color = &s_geometry.color;

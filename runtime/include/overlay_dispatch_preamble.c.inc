@@ -155,28 +155,28 @@ int psx_game_text_native_ok(uint32_t addr) {
  * v9 DLL stays safe on a host that predates a given callback. */
 uint32_t psx_cyc_load_word(CPUState *cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask) {
     if(psx_direct_native_enabled())return psx_native_span_word(cpu,addr,rt,reg_mask);
-    overlay_flush_cycles();
+    psx_direct_load_flush();   /* keeps the ramread load PC */
     if(g_cbs.cyc_load_word)return g_cbs.cyc_load_word(cpu,addr,rt,reg_mask);
     PSX_HR_CUSTOM_BUS_CALLBACK(cpu->read_word,psx_read_word,0u,4u);
     return cpu->read_word(addr);
 }
 uint16_t psx_cyc_load_half(CPUState *cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask) {
     if(psx_direct_native_enabled())return psx_native_span_half(cpu,addr,rt,reg_mask);
-    overlay_flush_cycles();
+    psx_direct_load_flush();   /* keeps the ramread load PC */
     if(g_cbs.cyc_load_half)return g_cbs.cyc_load_half(cpu,addr,rt,reg_mask);
     PSX_HR_CUSTOM_BUS_CALLBACK(cpu->read_half,psx_read_half,0u,2u);
     return cpu->read_half(addr);
 }
 uint8_t psx_cyc_load_byte(CPUState *cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask) {
     if(psx_direct_native_enabled())return psx_native_span_byte(cpu,addr,rt,reg_mask);
-    overlay_flush_cycles();
+    psx_direct_load_flush();   /* keeps the ramread load PC */
     if(g_cbs.cyc_load_byte)return g_cbs.cyc_load_byte(cpu,addr,rt,reg_mask);
     PSX_HR_CUSTOM_BUS_CALLBACK(cpu->read_byte,psx_read_byte,0u,1u);
     return cpu->read_byte(addr);
 }
 uint32_t psx_cyc_lwc2_read(CPUState *cpu, uint32_t addr) {
     if(psx_direct_native_enabled())return psx_native_span_lwc2(cpu,addr);
-    overlay_flush_cycles();
+    psx_direct_load_flush();   /* keeps the ramread load PC */
     if(g_cbs.cyc_lwc2_read)return g_cbs.cyc_lwc2_read(cpu,addr);
     PSX_HR_CUSTOM_BUS_CALLBACK(cpu->read_word,psx_read_word,0u,4u);
     return cpu->read_word(addr);
@@ -365,6 +365,15 @@ uint32_t psx_ws_xclip_bound(uint32_t vanilla) {
 /* [[widescreen.cull.sxy]] fold AND (ws_cull_edge.h). MUST match gpu.c. */
 uint32_t psx_ws_cull_sxy_and(uint32_t acc, uint32_t sxy) {
     return psx_ws_sxy_and_value(acc, sxy, psx_ws_x_margin());
+}
+/* [[widescreen.cull.window]] lower bound and upper test (ws_cull_edge.h).
+ * The emitter writes them only where all five window words match the
+ * captured overlay. MUST match gpu.c. */
+uint32_t psx_ws_cull_window_lower(uint32_t cam, int32_t imm) {
+    return psx_ws_window_lower_value(cam, imm, psx_ws_x_margin());
+}
+uint32_t psx_ws_cull_window_upper(uint32_t x, uint32_t cam) {
+    return psx_ws_window_upper_value(x, cam, psx_ws_x_margin());
 }
 uint32_t psx_ws_cull_keep_result(uint32_t vanilla, uint32_t forced) {
     return g_cbs.ws_cull_keep_result

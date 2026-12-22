@@ -232,6 +232,15 @@ typedef struct {
 void  gl_renderer_bloom_debug(float strength, float threshold, int time,
                               GlBloomInfo *out);
 int  gl_renderer_set_post_aa(int mode);
+/* Present upscaler: FSR 1 (EASU while the rendered image is smaller than
+ * the window, then RCAS sharpening). Presentation only. sharpness_pct 0..100
+ * (100 strongest; 90 = AMD's default 0.2 stops). */
+enum { GL_UPSCALER_OFF = 0, GL_UPSCALER_FSR1 = 1 };
+int  gl_renderer_set_upscaler(int mode, int sharpness_pct);
+int  gl_renderer_upscaler(void);
+int  gl_renderer_upscaler_engaged(void);   /* FSR on and the last frame upscaled */
+void gl_renderer_upscaler_stats(int *sharpness_pct, uint64_t *easu_frames,
+                                uint64_t *rcas_passes);
 int  gl_renderer_post_aa(void);
 uint64_t gl_renderer_post_aa_passes(void);
 double gl_renderer_post_aa_gpu_us(void);   /* debug builds, PSX_POST_AA_TIME=N: mean pass time (us), resets */
@@ -312,6 +321,10 @@ int gl_renderer_present_wide_fbo(int disp_x, int disp_y, int disp_h, int linear)
  * read for. */
 int gl_renderer_present_wide_fbo_shutter(int disp_x, int disp_y, int disp_h, int linear,
                                          uint32_t shutter_open_q16);
+int gl_renderer_wide_fade(int y, int height, int gain, int apply);
+struct PSXModWideTransition;
+int gl_renderer_present_wide_transition(int x, int y, int h, int linear,
+                                        uint32_t shutter, const struct PSXModWideTransition *effect);
 /* Shutter for the next gl_renderer_present() wide frame (CPU-readout fallback);
  * reveal_src/total_src are source columns. Consumed by that present. */
 /* Fixed frame (ws_shutter.h): reveal/total source columns of the wide present,
@@ -320,9 +333,9 @@ int gl_renderer_present_wide_fbo_shutter(int disp_x, int disp_y, int disp_h, int
 void gl_renderer_set_fixed_frame(int reveal_src, int total_src);
 void gl_renderer_set_cpu_wide_shutter(uint32_t open_q16, int reveal_src, int total_src);
 
-/* Display aspect for the present letterbox (default 4:3). A wide aspect
- * stretches the 4:3 frame; pair with gte_set_display_aspect (cpu_state.h)
- * for the widescreen field-of-view hack. */
+/* Original picture (also used for pinned menus and movies) and full
+ * output rectangle. The projection expands by their ratio. */
+void gl_renderer_set_base_aspect(int num, int den);
 void gl_renderer_set_display_aspect(int num, int den);
 
 /* Scanline post-process (host display setting). on toggles the effect; strength

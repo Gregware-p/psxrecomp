@@ -747,6 +747,9 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
             add_test(NAME host_pause_first_present_test COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_host_pause_first_present.py
                 --cxx ${CMAKE_CXX_COMPILER})
+            add_test(NAME pause_loop_pad_release_test COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pause_loop_pad_release.py
+                --cxx ${CMAKE_CXX_COMPILER})
         endif()
         add_test(NAME guest_implementation_binding_test COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_guest_implementation.py"
@@ -1033,6 +1036,18 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
                 --output "${CMAKE_CURRENT_BINARY_DIR}/gl-bloom-results")
         set_tests_properties(gl_bloom_test PROPERTIES
             LABELS "gpu;opengl;hardware" TIMEOUT 0 SKIP_RETURN_CODE 77)
+        # FSR 1 ([video] upscaler): EASU on an upscaling present plus RCAS,
+        # flat colours exact, off byte-identical, no EASU at 1:1.
+        add_test(NAME gl_fsr_test
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gl_texture_filter.py"
+                --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_fsr.c"
+                --cc "${CMAKE_C_COMPILER}"
+                --sdl-include "$<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>"
+                --sdl-library "$<TARGET_FILE:SDL3::SDL3-static>"
+                --output "${CMAKE_CURRENT_BINARY_DIR}/gl-fsr-results")
+        set_tests_properties(gl_fsr_test PROPERTIES
+            LABELS "gpu;opengl;hardware" TIMEOUT 0 SKIP_RETURN_CODE 77)
         add_test(NAME gl_hd_texture_pack_test
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gl_texture_filter.py"
@@ -1069,6 +1084,10 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         set_tests_properties(gl_present_ring_restart_test PROPERTIES
             LABELS "gpu;opengl;hardware" TIMEOUT 0 SKIP_RETURN_CODE 77)
     endif()
+    add_executable(renderer_choices_test tests/test_renderer_choices.cpp)
+    target_include_directories(renderer_choices_test PRIVATE include)
+    add_test(NAME renderer_choices_test COMMAND renderer_choices_test)
+
     add_executable(launcher_device_roundtrip_test
         tests/test_launcher_device_roundtrip.cpp)
     target_include_directories(launcher_device_roundtrip_test PRIVATE include)
@@ -1340,6 +1359,22 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
     target_compile_definitions(controller_binding_snapshot_test PRIVATE SDL_MAIN_HANDLED $<$<BOOL:${PSX_SDL3}>:PSX_SDL3=1>)
     target_link_libraries(controller_binding_snapshot_test PRIVATE ${PSX_SDL_LIBRARIES} recomp-input::core)
     add_test(NAME controller_binding_snapshot_test COMMAND controller_binding_snapshot_test)
+
+    if(WIN32 AND PSX_SDL3)
+        foreach(mode default raw)
+            set(t controller_input_hints_${mode}_test)
+            add_executable(${t} tests/test_controller_input_hints.cpp)
+            target_include_directories(${t} PRIVATE include ${PSX_SDL_INCLUDE_DIRS})
+            target_compile_definitions(${t} PRIVATE SDL_MAIN_HANDLED PSX_SDL3=1)
+            if(mode STREQUAL "raw")
+                target_compile_definitions(${t} PRIVATE PSX_WINDOWS_RAW_MULTITAP=1)
+            endif()
+            target_link_libraries(${t} PRIVATE ${PSX_SDL_LIBRARIES})
+            add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env
+                --unset=SDL_JOYSTICK_RAWINPUT --unset=SDL_JOYSTICK_RAWINPUT_CORRELATE_XINPUT
+                $<TARGET_FILE:${t}>)
+        endforeach()
+    endif()
 
     add_executable(mouse_binding_suppression_test tests/test_mouse_binding_suppression.c)
     target_include_directories(mouse_binding_suppression_test PRIVATE include ${PSX_SDL_INCLUDE_DIRS})
@@ -2621,6 +2656,10 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
     target_compile_features(disc_roster_test PRIVATE cxx_std_17)
     add_test(NAME disc_roster_test COMMAND disc_roster_test)
 
+    add_executable(cdrom_xa_resample_test tests/test_cdrom_xa_resample.c)
+    target_include_directories(cdrom_xa_resample_test PRIVATE src)
+    add_test(NAME cdrom_xa_resample_test COMMAND cdrom_xa_resample_test)
+
     add_executable(cdrom_irq_mask_test tests/test_cdrom_irq_mask.c)
     target_include_directories(cdrom_irq_mask_test PRIVATE src)
     add_test(NAME cdrom_irq_mask_test COMMAND cdrom_irq_mask_test)
@@ -2983,6 +3022,14 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         target_link_libraries(sw_bilinear_page_edge_test PRIVATE m)
     endif()
     add_test(NAME sw_bilinear_page_edge_test COMMAND sw_bilinear_page_edge_test)
+
+    # Texture colour modulation uses the full 8-bit vertex colour.
+    add_executable(sw_texture_modulation_test tests/test_sw_texture_modulation.c)
+    target_include_directories(sw_texture_modulation_test PRIVATE include src)
+    if(NOT WIN32)
+        target_link_libraries(sw_texture_modulation_test PRIVATE m)
+    endif()
+    add_test(NAME sw_texture_modulation_test COMMAND sw_texture_modulation_test)
 
     add_executable(gpu_vk_upload_alignment_test
         tests/test_gpu_vk_upload_alignment.c)

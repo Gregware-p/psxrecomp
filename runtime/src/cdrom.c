@@ -21,6 +21,7 @@
 #include "psx_cycles.h"
 #include "psx_netplay.h"
 #include "savestate.h"
+#include "cdrom_xa_resample.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1248,6 +1249,8 @@ static int16_t clamp16_cd(int32_t v) {
     return (int16_t)v;
 }
 
+static XaResampler s_xa_rs;
+
 static void xa_reset_decode(void) {
     xa_hist_l[0] = xa_hist_l[1] = 0;
     xa_hist_r[0] = xa_hist_r[1] = 0;
@@ -1255,6 +1258,7 @@ static void xa_reset_decode(void) {
     xa_stream_channel = 0xFF;
     xa_stream_coding = 0xFF;
     xa_stream_active = 0;
+    xa_resampler_reset(&s_xa_rs);
 }
 
 /* CD-audio volume matrix ([data_source][output_port], 0x80 = unity) applied
@@ -1366,31 +1370,12 @@ static int xa_decode_sector_4bit_mono(const uint8_t* data, int16_t* out) {
     return pair;
 }
 
+/* Output resampler state, continuous across sectors (cdrom_xa_resample.h).
+ * Its output feeds the SPU CD input, which is guest state (spu.c), so it is on
+ * the snapshot wire (CDFA) and a restore resumes it exactly. */
 static int xa_resample_to_44100(const int16_t* in, int in_frames,
                                 int sample_rate, int16_t* out, int max_frames) {
-    if (!in || !out || in_frames <= 0 || sample_rate <= 0 || max_frames <= 0) return 0;
-    int out_frames = 0;
-    int in_pos = 0;
-    int phase = 0;
-
-    while (in_pos < in_frames && out_frames < max_frames) {
-        int next_pos = (in_pos + 1 < in_frames) ? in_pos + 1 : in_pos;
-        int32_t cur_l = in[in_pos * 2 + 0];
-        int32_t cur_r = in[in_pos * 2 + 1];
-        int32_t next_l = in[next_pos * 2 + 0];
-        int32_t next_r = in[next_pos * 2 + 1];
-        out[out_frames * 2 + 0] = (int16_t)(cur_l + ((next_l - cur_l) * phase) / 44100);
-        out[out_frames * 2 + 1] = (int16_t)(cur_r + ((next_r - cur_r) * phase) / 44100);
-        out_frames++;
-
-        phase += sample_rate;
-        while (phase >= 44100) {
-            phase -= 44100;
-            in_pos++;
-        }
-    }
-
-    return out_frames;
+    return xa_resampler_run(&s_xa_rs, in, in_frames, sample_rate, out, max_frames);
 }
 
 /* Always-on XA zero-run scanner (audio_trace event ring). Decoded XA music
@@ -3873,6 +3858,9 @@ static int cdrom_snap_emit(PstW *w, int extended) {
            ? cycles_until_due(queued_due_cyc) + 1 : 0);
         WU(0x39464443u); /* CDF9: pickup position and pause, for the next seek */
         WI(drive_head_lba); W8(drive_paused);
+        WU(0x41464443u); /* CDFA: XA output resampler, continuous across sectors */
+        W8(s_xa_rs.valid); WI(s_xa_rs.phase);
+        WI(s_xa_rs.prev[0]); WI(s_xa_rs.prev[1]);
     }
 
 #undef W8
@@ -3953,6 +3941,8 @@ static int cdrom_snap_parse(PstR *r) {
     queued_due_cyc = queued_cmd.pending && i > 0
         ? psx_cycle_count + (uint32_t)(i - 1) : 0;
     RU(u); RI(drive_head_lba); R8(drive_paused);
+    RU(u); R8(s_xa_rs.valid); RI(s_xa_rs.phase);
+    RI(s_xa_rs.prev[0]); RI(s_xa_rs.prev[1]);
 
 #undef R8
 #undef RI
@@ -3969,6 +3959,9 @@ static int cdrom_snap_parse(PstR *r) {
 
 /* Highest LBA a disc can address (99:59:74). */
 #define CDROM_SNAP_MAX_HEAD_LBA (100 * 60 * 75)
+/* Lowest: SetLoc accepts 00:00:00, and msf_to_lba puts the 2 s pregap below
+ * LBA 0, so a seek or read there leaves the head at -150..-1. */
+#define CDROM_SNAP_MIN_HEAD_LBA (-150)
 
 static uint32_t cdrom_snapshot_prefix_bytes(void) {
     PstW w;
@@ -4014,8 +4007,17 @@ int cdrom_snapshot_validate(const uint8_t *p, uint32_t len) {
     int32_t head;
     uint8_t paused;
     if (!pst_r_u32(&r, &magic) || magic != 0x39464443u ||
-        !pst_r_i32(&r, &head) || head < 0 || head > CDROM_SNAP_MAX_HEAD_LBA ||
+        !pst_r_i32(&r, &head) || head < CDROM_SNAP_MIN_HEAD_LBA ||
+        head > CDROM_SNAP_MAX_HEAD_LBA ||
         !pst_r_u8(&r, &paused) || paused > 1) return 0;
+    uint8_t rs_valid;
+    int32_t rs_phase, rs_prev_l, rs_prev_r;
+    if (!pst_r_u32(&r, &magic) || magic != 0x41464443u ||
+        !pst_r_u8(&r, &rs_valid) || rs_valid > 1 ||
+        !pst_r_i32(&r, &rs_phase) || rs_phase < 0 || rs_phase >= 44100 ||
+        !pst_r_i32(&r, &rs_prev_l) || rs_prev_l < INT16_MIN || rs_prev_l > INT16_MAX ||
+        !pst_r_i32(&r, &rs_prev_r) || rs_prev_r < INT16_MIN || rs_prev_r > INT16_MAX)
+        return 0;
     return r.p == r.end;
 }
 
