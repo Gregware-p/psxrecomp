@@ -543,6 +543,127 @@ static void indexed_palette_scene(const char* root) {
     check(native[0]==0x03e0,"indexed presentation preserves native source-index RGB");
 }
 
+/* Reuse the indexed fixture above. Native texels are green, replacement
+ * texels are blue. Keep geometry identical for all three cases. */
+static void mmv3_map_snapshot(int matched, int refuse_upload) {
+    uint16_t indices[16], palette[16] = {0};
+    for (int i = 0; i < 16; ++i) indices[i] = matched ? 0x1111 : 0x3333;
+    palette[1] = palette[3] = 0x03e0;
+    palette[2] = 0x7c00;
+    state();
+    gl_renderer_clear_hd_texture_cache();
+    gr_vram_transfer_in(640, 300, 16, 1, palette);
+    gr_vram_transfer_in(640, 0, 4, 4, indices);
+    gr_set_draw_area(0, 0, 639, 511);
+    /* A decoded match can have valid dimensions yet no usable GL texture. */
+    const int limit = s_gl_max_dim;
+    if (refuse_upload) s_gl_max_dim = 1;
+    gr_draw_textured_rect(32, 32, 16, 4, 0, 0, 640, 300, 10u);
+    gr_draw_textured_rect(560, 464, 16, 4, 0, 0, 640, 300, 10u);
+    s_gl_max_dim = limit;
+    const int hd = matched && !refuse_upload;
+    check(s_mmv3_map.source == (hd ? 2 : 0), "MMV3 only records rendered replacements");
+
+    state();
+    for (int y = 0; y < 512; y += 128) {
+        for (int x = 0; x < 640; x += 32) {
+            glb_copy_rect(x, y, 960, 0, 34, y == 384 ? 128 : 130);
+            glb_draw_textured_rect_scaled(640+x/2, 256+y/2, 16, 64, 0, 0, 32, 128,
+                                          0, 0, (2 << 7) | 15);
+        }
+    }
+    glb_copy_rect(640, 256, 0, 0, 320, 256);
+    check(s_mmv3_map.saved == hd, "MMV3 snapshot requires an HD draw");
+}
+
+/* Exercise the production copy and return path on a synthetic map.
+ * Two native pixels have the opposite masks to the filtered HD samples. */
+static void mmv3_map_scene(void) {
+    const int S = s_hr_scale;
+    if (s_hiw || S <= 1) return;
+    state();
+    const uint16_t words[] = {0x801f, 0x001f};
+    glb_vram_transfer_in(640, 256, 2, 1, words);
+    flush_cpu_upload();
+    hr_begin(0);
+    for (int i = 0; i < 2; ++i) {
+        glScissor(i*2*S, 0, 2*S, 2*S);
+        glClearColor(1, 0, 0, (float)i);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glScissor(i*2*S, 0, 1, 1);
+        glClearColor(1, 0, 0, (float)(1-i));
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    /* Faded grass and a boundary case. Native VRAM drops the low three
+     * bits, even though the full-resolution map still has 8-bit colors. */
+    glScissor(4*S, 0, 2*S, 2*S);
+    glClearColor(12/255.f, 54/255.f, 12/255.f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(6*S, 0, 2*S, 2*S);
+    glClearColor(7/255.f, 8/255.f, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    hr_end();
+    mmv3_backdrop_reset(&s_mmv3_map);
+    s_mmv3_map.step = 80 * 4; /* last tile completed */
+    glb_copy_rect(640, 256, 0, 0, 320, 256);
+    check(s_mmv3_map.saved, "MMV3 snapshot arms expansion");
+    glb_copy_rect(0, 0, 640, 256, 320, 256);
+    glb_set_mask_bits(0, 1);
+    glb_draw_flat_rect(0, 0, 2, 1, 0x03e0);
+    flush_flat_batch();
+    uint8_t p[4];
+    hr_begin(0);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    check(p[0] > 200 && !p[1] && p[3] == 255, "MMV3 protected red survives checked draw");
+    glReadPixels(S, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    check(!p[0] && p[1] > 200 && !p[3], "MMV3 writable red accepts checked draw");
+    glReadPixels(2*S, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    check(p[0] == 8 && p[1] == 48 && p[2] == 8, "MMV3 faded map matches native RGB555");
+    glReadPixels(3*S, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    check(!p[0] && p[1] == 8 && p[2] == 248, "MMV3 snapshot truncates instead of rounding");
+    hr_end();
+
+    mmv3_map_snapshot(0, 0); /* no match */
+    mmv3_map_snapshot(1, 1); /* GL upload refused */
+    /* Interrupt a real expansion. A no-op keeps the snapshot, but a
+     * rebuilt surface must not resume it, even at the original scale. */
+    mmv3_map_snapshot(1, 0);
+    glb_copy_rect(0, 0, 640, 256, 320, 256);
+    glb_copy_rect(640, 256, 960, 0, 34, 130);
+    check(gl_renderer_set_internal_scale_live(S) == S && s_mmv3_map.saved &&
+          s_mmv3_map.expanding && s_mmv3_map.step == 2, "MMV3 same scale keeps expansion");
+    check(gl_renderer_set_internal_scale_live(1) == 1, "MMV3 switch to native scale");
+    check(!s_mmv3_map.saved && !s_mmv3_map.expanding && !s_mmv3_map.step,
+          "MMV3 scale change drops interrupted expansion");
+    check(gl_renderer_set_internal_scale_live(S) == S, "MMV3 restore original scale");
+    glb_copy_rect(640, 256, 960, 0, 34, 130);
+    check(!s_mmv3_map.step, "MMV3 old snapshot cannot restart after rescaling");
+
+    mmv3_map_snapshot(1, 0); /* real replacement */
+    glb_copy_rect(0, 0, 640, 256, 320, 256);
+    for (int y = 0; y < 256; y += 128) {
+        for (int x = 0; x < 320; x += 32) {
+            glb_copy_rect(640+x, 256+y, 960, 0, 34, y ? 128 : 130);
+            glb_draw_textured_rect_scaled(2*x, 2*y, 64, 256, 0, 0, 32, 128,
+                                          0, 0, (2 << 7) | 15);
+            if (!x && !y)
+                check(s_mmv3_map.step == 4 && s_mmv3_map.expanding, "MMV3 expansion starts");
+        }
+    }
+    check(!s_mmv3_map.saved && !s_mmv3_map.step && s_mmv3_map.expanding,
+          "MMV3 expansion consumes the snapshot");
+    hr_begin(0);
+    const int points[][2] = {{36, 34}, {564, 466}};
+    for (int i = 0; i < 2; ++i) {
+        const int x = points[i][0], y = points[i][1];
+        glReadPixels(x*S, y*S, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+        check(p[2] > 200 && p[1] < 20, "MMV3 expansion restores blue HD pixels");
+        check((vram[y*1024+x] & 0x7fff) == 0x03e0, "MMV3 native pixels stay green");
+    }
+    hr_end();
+    gl_renderer_restage_vram_after_savestate();
+}
+
 int main(int argc,char** argv) {
     if(argc==2 && !strcmp(argv[1],"--native-baseline")) {
         char* native_args[]={"hd-baseline","4","twin","1"};
@@ -939,6 +1060,7 @@ int main(int argc,char** argv) {
         check(fg_real_hud_hd>0,"Smooth motion + HD: real HUD is the HD replacement");
     }
     indexed_palette_scene(argv[1]);
+    mmv3_map_scene();
     memcpy(reference,vram,sizeof(vram));
     gl_renderer_set_cpu_auth_dual(1);
     gpu_hd_textures_shutdown();
