@@ -51,6 +51,7 @@ void vk_renderer_present_blank(void){}
 void vk_renderer_sync_cpu(void){}
 void vk_renderer_restage_vram_after_savestate(void){}
 void vk_renderer_set_present_mode(int m){(void)m;}
+void vk_renderer_set_base_aspect(int n,int d){(void)n;(void)d;}
 void vk_renderer_set_display_aspect(int n,int d){(void)n;(void)d;}
 void vk_renderer_set_refresh_hz(double hz){(void)hz;}
 int  vk_renderer_last_present_generated(void){return 0;}
@@ -92,7 +93,14 @@ uint64_t g_diag_vk_tex_flushes_total;
 #define VRAM_H PSX_GPU_VRAM_HEIGHT
 
 static int s_aspect_num = 4, s_aspect_den = 3;
+static int s_base_num = 4, s_base_den = 3;
 
+void vk_renderer_set_base_aspect(int num, int den) {
+    if (num <= 0 || den <= 0 || (s_base_num == num && s_base_den == den)) return;
+    vk_geometry_invalidate();
+    s_base_num = num;
+    s_base_den = den;
+}
 void vk_renderer_set_display_aspect(int num, int den) {
     if (num <= 0 || den <= 0) { num = 4; den = 3; }
     if (num != s_aspect_num || den != s_aspect_den) vk_geometry_invalidate();
@@ -3130,8 +3138,8 @@ int vk_renderer_present_vram(int disp_x, int disp_y, int w, int h,
 
     int S = s_scale;
     VkOffset3D dst[2];
-    s_perf_cur.aspect_num = force_4_3 ? 4 : s_aspect_num;
-    s_perf_cur.aspect_den = force_4_3 ? 3 : s_aspect_den;
+    s_perf_cur.aspect_num = force_4_3 ? s_base_num : s_aspect_num;
+    s_perf_cur.aspect_den = force_4_3 ? s_base_den : s_aspect_den;
     letterbox((int)s_sc_extent.width, (int)s_sc_extent.height,
               s_perf_cur.aspect_num, s_perf_cur.aspect_den, dst);
 
@@ -3265,7 +3273,7 @@ void vk_renderer_present_cpu(const uint32_t *pixels, int src_w, int src_h,
     sc_clear_black(cb, sc);
 
     VkOffset3D dst[2];
-    letterbox((int)s_sc_extent.width, (int)s_sc_extent.height, force_4_3 ? 4 : s_aspect_num, force_4_3 ? 3 : s_aspect_den, dst);
+    letterbox((int)s_sc_extent.width, (int)s_sc_extent.height, force_4_3 ? s_base_num : s_aspect_num, force_4_3 ? s_base_den : s_aspect_den, dst);
     /* Short GP1(07h) bands: letterbox inside the 4:3 rect (see GL present). */
     if (src_h > 0 && src_h < 240) {
         int box_h = dst[1].y - dst[0].y;
@@ -3310,11 +3318,9 @@ int vk_renderer_present_wide(int disp_x, int disp_y, int disp_h, int linear) {
     if (!acquire_present(&sc, &cb, &idx, &fr)) return 1;  /* frame skipped/recreated */
 
     int S = s_scale;
-    int native_w = s_wide_w - 2 * s_wide_offset;
-    if (native_w <= 0) native_w = s_wide_w;
     VkOffset3D dst[2];
     letterbox((int)s_sc_extent.width, (int)s_sc_extent.height,
-              4 * s_wide_w, 3 * native_w, dst);
+              s_aspect_num, s_aspect_den, dst);
 
     /* Opaque shader present first (see pp_draw); blit only as the fallback. */
     img_to(cb, s_wide_img[i], &s_wide_layout[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4597,14 +4603,14 @@ static void vkb_draw_flat_triangle(int x0,int y0,int x1,int y1,int x2,int y2,uin
     tri3(PCX(0,x0),PCY(0,y0),col, PCX(1,x1),PCY(1,y1),col, PCX(2,x2),PCY(2,y2),col);
     precise_consumed();
 }
-static void vkb_draw_gouraud_triangle(int x0,int y0,uint16_t c0,int x1,int y1,uint16_t c1,int x2,int y2,uint16_t c2){
+static void vkb_draw_gouraud_triangle(int x0,int y0,uint32_t c0,int x1,int y1,uint32_t c1,int x2,int y2,uint32_t c2){
     int native_previous = depth24_cpu_draw_begin();
     if (native_previous >= 0) {
         sw_draw_gouraud_triangle(x0,y0,c0,x1,y1,c1,x2,y2,c2);
         depth24_cpu_draw_end(native_previous);
     }
     geo_prim_begin();
-    float a[3],b[3],cc[3]; col555(c0,a); col555(c1,b); col555(c2,cc);
+    float a[3],b[3],cc[3]; col888(c0,a); col888(c1,b); col888(c2,cc);
     tri3(PCX(0,x0),PCY(0,y0),a, PCX(1,x1),PCY(1,y1),b, PCX(2,x2),PCY(2,y2),cc);
     precise_consumed();
 }
@@ -4686,14 +4692,14 @@ static void vkb_draw_line(int x0,int y0,int x1,int y1,uint16_t c){
     geo_prim_begin();
     float col[3]; col555(c, col); line_quad(x0,y0,x1,y1,col,col);
 }
-static void vkb_draw_shaded_line(int x0,int y0,uint16_t c0,int x1,int y1,uint16_t c1){
+static void vkb_draw_shaded_line(int x0,int y0,uint32_t c0,int x1,int y1,uint32_t c1){
     int native_previous = depth24_cpu_draw_begin();
     if (native_previous >= 0) {
         sw_draw_shaded_line(x0,y0,c0,x1,y1,c1);
         depth24_cpu_draw_end(native_previous);
     }
     geo_prim_begin();
-    float a[3],b[3]; col555(c0,a); col555(c1,b); line_quad(x0,y0,x1,y1,a,b);
+    float a[3],b[3]; col888(c0,a); col888(c1,b); line_quad(x0,y0,x1,y1,a,b);
 }
 
 /* ---- textured primitives + VRAM->VRAM copy (Phase 3) ------------------- */
@@ -5427,8 +5433,8 @@ int vk_renderer_present_geometry_extra(uint64_t version) {
     VkImage sc; VkCommandBuffer cb; uint32_t idx, fr;
     if (!acquire_present(&sc, &cb, &idx, &fr)) return 0;
     VkOffset3D dst[2];
-    s_perf_cur.aspect_num = s_ex_force43 ? 4 : s_aspect_num;
-    s_perf_cur.aspect_den = s_ex_force43 ? 3 : s_aspect_den;
+    s_perf_cur.aspect_num = s_ex_force43 ? s_base_num : s_aspect_num;
+    s_perf_cur.aspect_den = s_ex_force43 ? s_base_den : s_aspect_den;
     letterbox((int)s_sc_extent.width, (int)s_sc_extent.height,
               s_perf_cur.aspect_num, s_perf_cur.aspect_den, dst);
     VkGeometryImage *color = &s_geometry.color;

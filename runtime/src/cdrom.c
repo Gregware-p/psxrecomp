@@ -11,6 +11,8 @@
  */
 
 #include "cdrom.h"
+#include "cdrom_seek_time.h"
+#include "psx_video_timing.h"
 #include "cdrom_irq.h"
 #include "cdrom_lid.h"
 #include "dma.h"
@@ -224,12 +226,11 @@ static uint64_t command_history_seq;
 static uint8_t seek_min, seek_sec, seek_sect;
 static int     s_setloc_lba = -1;  /* LBA captured at SetLoc time */
 static uint64_t s_stream_generation = 1;
-static int     setloc_seek_far;
+static int     setloc_seek_far;  /* nothing reads it; the save-state layout has it */
 static int     setloc_pending;   /* a Setloc has been issued and not consumed */
 
 /* Drive mechanism, for the seek time of a read: the sector under the pickup
- * and whether the drive is in its pause state (Beetle PS_CDC CurSector and
- * DriveStatus == DS_PAUSED). */
+ * and whether the drive is in its pause state. */
 static int     drive_head_lba;
 static uint8_t drive_paused;
 
@@ -425,7 +426,7 @@ uint32_t g_cd_overwrite_last_frame = 0;
 /* 'instant' disc speed (divisor 0): as fast as the engine can absorb WITHOUT
  * starving the 60Hz VBLANK or the main loop. A flat CDROM_MIN_DELAY collapses
  * every sector read to 500cy, so a multi-sector load fires ~1100 DMA-completion
- * IRQs per VBLANK frame (564480/500). That buries VBLANK and the main loop
+ * IRQs per VBLANK frame (566204/500). That buries VBLANK and the main loop
  * under a DMA-IRQ storm — the field loop is pinned and the watchdog reports a
  * freeze. Floor the per-response period so at most ~CDROM_INSTANT_MAX_PER_FRAME
  * sector IRQs land per frame. At 32/frame this is still ~3x faster than 4x
@@ -434,7 +435,7 @@ uint32_t g_cd_overwrite_last_frame = 0;
  * guarantee in interrupts.c (the real anti-starvation fix); this floor keeps
  * the exception VOLUME sane so the framerate doesn't collapse. Tunable via the
  * MAX_PER_FRAME knob. */
-#define VBLANK_CYCLES_NTSC          564480   /* 33.8688 MHz / 60 Hz; matches interrupts.c */
+#define VBLANK_CYCLES_NTSC          ((int)PSX_VBLANK_CYCLES_NTSC)
 #define CDROM_INSTANT_MAX_PER_FRAME_DEFAULT 32
 #define CDROM_SINGLE_SPEED_SECTOR_CYCLES 451584
 
@@ -699,13 +700,21 @@ static int sector_delay_cycles(void) {
     return apply_read_speed(base);
 }
 
-static int seek_complete_delay_cycles(void) {
-    /* PCSX carries a far-SetLoc seek state and explicitly calls out Rockman X5:
-     * far SeekL/SeekP completes after roughly four 1x sector periods, while a
-     * near/already-settled seek returns quickly. */
-    int base = setloc_seek_far ? (CDROM_SINGLE_SPEED_SECTOR_CYCLES * 4) : 0x800;
-    return apply_speed(base);
+/* Something shortens this session's loads (resident data, Fast Loading, CD
+ * Speed, a warm route): a seek for data then takes no disc time at all. Films,
+ * XA and CD audio are not loads and keep the drive's own time; `media` names
+ * the mode bits that tell them apart, as in apply_read_speed. */
+static int (*s_loading_mod_active)(void);
+void cdrom_set_loading_mod_query(int (*query)(void)) { s_loading_mod_active = query; }
+
+static int seek_is_free(unsigned media) {
+    if (xa_stream_active || (mode_reg & media)) return 0;
+    return g_disc_speed_divisor != 1 || s_warm_route_active ||
+           (s_loading_mod_active && s_loading_mod_active());
 }
+
+/* The controller's answer to SeekL/SeekP when the seek itself is free. */
+#define CDROM_FREE_SEEK_ANSWER 0x800
 
 /* Pending second-response command. due_cyc is an absolute guest deadline —
  * the drive clock never freezes while irq_flag is set (ack only gates
@@ -1605,14 +1614,16 @@ static int      pending_dataready_slot;   /* ring slot THIS INT1 announces */
  * next INT1's response FIFO and read slot are installed in between, the
  * transfer drains the WRONG sector. Measured: the guest acks sector 110's
  * INT1, 111 is presented instantly, and 111 lands in the buffer meant for 110
- * -- which is why psx-runtime fills 109,111,111,113,113 where DuckStation
- * fills 109,110,111,112,113.
+ * -- which is why psx-runtime fills 109,111,111,113,113 where a reference
+ * emulator fills 109,110,111,112,113.
  *
- * DuckStation guards the same window (QueueDeliverAsyncInterrupt): after an
- * ack, diff since the last interrupt is 0, so it always schedules rather than
- * delivering inline, "give it enough time to read the response out ... the
- * real console does something similar anyway, the INT1 task won't run
- * immediately after the INT3 is cleared." */
+ * So the notification is always scheduled a little after the ack and never
+ * delivered inside it. PSX-SPX cdromdrive, "CDROM Incoming Data / Buffer
+ * Overrun Timings", says tentatively, and only about INT1 when further sectors
+ * are already buffered, that "there seems to be a small delay between the
+ * acknowledge and the next interrupt"; it gives no length for it. Scheduling
+ * after every ack follows a reference emulator's handling; scheduled for
+ * replacement, see docs/PROVENANCE.md. */
 #define CDROM_PEND_PRESENT_DELAY 500
 static uint64_t pending_present_due;
 static uint64_t s_int1_pended;            /* INT1s that had to wait for ack */
@@ -1629,10 +1640,13 @@ static void cdrom_clear_pending_dataready(void) {
 
 /* A Read issued while the drive is ALREADY streaming the very sector the
  * pending Setloc names is not a new read -- it is the game saying "keep
- * going". DuckStation's Read handler does exactly this (cdrom.cpp: "Ignoring
- * read command with pending/same setloc, already reading"), and only calls
- * BeginReading -- the thing that clears the sector buffers and re-arms the
- * read-start latency -- when the request actually moves the drive.
+ * going". The sector buffers are cleared and the read-start latency re-armed
+ * only when the request actually moves the drive. PSX-SPX cdromdrive, "Setloc,
+ * Read, Pause", says that with an unprocessed Setloc "the drive is
+ * automatically seeking the Setloc location", and makes no exception for a
+ * Setloc naming the sector already due next. This code does make that
+ * exception, following a reference emulator's handling; scheduled for
+ * replacement, see docs/PROVENANCE.md.
  *
  * Restarting instead costs two things, both measured on the palette load:
  *
@@ -1644,7 +1658,7 @@ static void cdrom_clear_pending_dataready(void) {
  *   2. Every request pays the read-start delay again (a flat 451,584 cycles
  *      when this was measured): 451,584 of the 456,000-cycle gap before each
  *      individually requested sector. That is why this load took 13 guest
- *      frames here and 2 on DuckStation.
+ *      frames here and 2 on a reference emulator.
  *
  * The drive is left running and the command is ACKed, exactly as when it is
  * accepted -- the guest sees the same INT3, just without the restart. */
@@ -1665,45 +1679,48 @@ static void read_seek_landed(void) {
     last_sector_header_stale = 0;
 }
 
-/* Seek time before a ReadN/ReadS reaches its first sector, from the sector
- * under the pickup to `target`. Beetle PS_CDC::CalcSeekTime (cdc.cpp):
- *   - motor stopped: the pickup starts at sector 0, plus one second of
- *     spin-up;
- *   - travel: |distance| * 33868800 / (72*60*75) cycles (the whole disc in
- *     about one second), at least 20000;
- *   - a jump of 2250 sectors or more adds 0.3 s of sled settling; a shorter
- *     one from the pause state adds Beetle's resume delay instead (1237952
- *     cycles at double speed, twice that at single speed);
- *   - PSX_GetRandU32(0, 25000) of jitter, taken at its midpoint so the
- *     runtime stays deterministic (netplay lockstep, save-state replay). */
-#define CDROM_SEEK_JITTER_MID_CYCLES 12500
-static int read_seek_cycles(int target) {
-    const int64_t clk = 33868800;
-    int64_t from = drive_head_lba;
-    int64_t ret = 0;
-    if (!(stat_reg & CDSTAT_MOTOR)) {
-        from = 0;
-        ret += clk;
-    }
-    int64_t dist = from > target ? from - target : (int64_t)target - from;
-    int64_t travel = dist * clk / (72 * 60 * 75);
-    ret += travel < 20000 ? 20000 : travel;
-    if (dist >= 2250)
-        ret += clk * 300 / 1000;
-    else if (drive_paused)
-        ret += (mode_reg & 0x80) ? 1237952 : 1237952 * 2;
-    ret += CDROM_SEEK_JITTER_MID_CYCLES;
-    return (int)ret;
+/* Spread of the seek end. No two seeks on the console take the same time: the
+ * controller polls the pickup from its own main loop. PSX-SPX ("CDROM -
+ * Response Timings") does not list seek times, but measures the sectors of one
+ * double-speed read arriving 322DFh to 3AB2Bh cycles apart, and that spread is
+ * used here. Without any, a read retried from VBlank lands on the same VBlank
+ * phase again and loses the same sector until the game gives up (issue #1149).
+ *
+ * The generator belongs to the emulated drive: seeded by cdrom_init, stepped
+ * once per read start, kept in the snapshot, fed by nothing from the host. A
+ * replay, a rollback and a netplay peer therefore draw the same values. */
+#define CDROM_SEEK_SPREAD_CYCLES (0x3AB2B - 0x322DF)
+#define CDROM_SEEK_SPREAD_SEED 0x50535831u
+static uint32_t seek_spread_state = CDROM_SEEK_SPREAD_SEED;
+static int seek_spread_next(void) {
+    /* xorshift32: full period, never reaches 0 from a non-zero state. */
+    uint32_t x = seek_spread_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    seek_spread_state = x;
+    return (int)(((uint64_t)x * (CDROM_SEEK_SPREAD_CYCLES + 1u)) >> 32);
 }
 
-/* Delay from a ReadN/ReadS that (re)starts the drive to its first sector.
- * Beetle ReadBase arms the seek (above); when the seek lands, the drive
- * reads its first sector one sector period later, at the current speed. */
+/* Seek time of SeekL/SeekP, and of a ReadN/ReadS before its first sector: one
+ * drive, one pickup, one time. From the sector under the pickup to `target`, by
+ * the model in cdrom_seek_time.h (docs/CD_SEEK_TIME.md). */
+static int cdrom_seek_cycles(int target) {
+    return (int)cdrom_seek_time(drive_head_lba, target,
+                                (stat_reg & CDSTAT_MOTOR) != 0, drive_paused,
+                                (mode_reg & 0x80) != 0);
+}
+
+/* Delay from a ReadN/ReadS that (re)starts the drive to its first sector: the
+ * seek (above), then one sector period to read it, at the current speed, plus
+ * the spread. A free seek keeps the spread: it belongs to the sector's arrival
+ * and stops a retry loop from landing on the same moment for ever (#1149). */
 static int read_start_delay_cycles(int target) {
     int period = (mode_reg & 0x80)
         ? (CDROM_SINGLE_SPEED_SECTOR_CYCLES / 2)
         : CDROM_SINGLE_SPEED_SECTOR_CYCLES;
-    return apply_read_speed(read_seek_cycles(target) + period);
+    const int seek = seek_is_free(0x48u) ? 0 : cdrom_seek_cycles(target);
+    return apply_read_speed(seek + seek_spread_next() + period);
 }
 
 static void start_read_stream(uint8_t cmd) {
@@ -2273,10 +2290,16 @@ static void exec_command(uint8_t cmd) {
     /* ENQUEUE: a CD command was issued (aux = command byte). */
     event_ring_record_aux(EV_ENQ, (uint8_t)SRC_CD_CMD, (uint32_t)cmd);
     /* A new command CANCELS the previous command's outstanding second
-     * response (psx-spx command flow; DuckStation BeginCommand "command
-     * cancellation"). The sub-CPU runs one transaction at a time: once a
-     * new command is accepted, the superseded command's INT2 is never
-     * delivered. Two-phase handlers below already overwrite `pending`;
+     * response: once a new command is accepted, the superseded command's
+     * INT2 is never delivered. Follows a reference emulator's handling;
+     * scheduled for replacement, see docs/PROVENANCE.md.
+     * PSX-SPX cdromdrive does not settle this. "BUSYSTS flag" says Stop's
+     * second response is dropped and a Pause sequence is not; the runs in
+     * "Double Commands (Pause then Getloc)" include one where the second
+     * Pause response is lost and one where it arrives; "Second
+     * Responses (INT2) (or INT5 if failed)" calls the result of a command
+     * sent between the two responses "probably totally unpredictable".
+     * Two-phase handlers below already overwrite `pending`;
      * this clears it for single-phase commands (GetStat/Setmode/Setloc/…)
      * and for ReadN/ReadS, which do not use `pending` at all.
      *
@@ -2665,15 +2688,19 @@ static void exec_command(uint8_t cmd) {
         read_min = seek_min;
         read_sec = seek_sec;
         read_sect = seek_sect;
-        /* Beetle PreSeekHack moves the pickup to the target at once; the seek
-         * ends in DS_STANDBY. */
-        drive_head_lba = msf_to_lba(seek_min, seek_sec, seek_sect);
-        drive_paused = 0;
-        stat_reg |= CDSTAT_SEEK;
-        response_push(stat_reg);
-        set_irq(CDIRQ_ACK);
+        /* The time is taken from where the pickup, the motor and the pause
+         * state are now. Then: Beetle PreSeekHack moves the pickup to the
+         * target at once; the seek ends in DS_STANDBY. */
         {
-            int lat = seek_complete_delay_cycles();
+            int target = msf_to_lba(seek_min, seek_sec, seek_sect);
+            /* Mode bit 0 (CD-DA) means the seek is for music, not for a load. */
+            int lat = seek_is_free(0x49u) ? CDROM_FREE_SEEK_ANSWER
+                                          : cdrom_seek_cycles(target) + seek_spread_next();
+            drive_head_lba = target;
+            drive_paused = 0;
+            stat_reg |= CDSTAT_SEEK | CDSTAT_MOTOR;   /* a spin-up is in the time */
+            response_push(stat_reg);
+            set_irq(CDIRQ_ACK);
             pending_arm(cmd, lat, 1); /* 0x15/0x16 — completed in process_pending */
             s_cd_probe_seek_count++;
             s_cd_probe_seek_cycles += (uint64_t)lat;
@@ -2823,8 +2850,10 @@ static void process_pending(uint32_t cycles) {
 
     case 0x15: /* SeekL complete */
     case 0x16: /* SeekP complete */
-        stat_reg &= ~CDSTAT_SEEK;
-        stat_reg |= CDSTAT_READ;   /* PSX-CD-003: GT1 waits for READ after seek */
+        /* The drive pauses on the target. Seek, Play and Read are never set
+         * together, and Read belongs to ReadN/ReadS (PSX-SPX, "Stat Seek/Play/Read bits");
+         * start_read_stream and read_seek_landed raise it there. */
+        stat_reg &= ~(CDSTAT_SEEK | CDSTAT_READ);
         setloc_seek_far = 0;
         setloc_pending = 0;
         last_sector_have_raw = GETLOCL_NO_HEADER;
@@ -3068,6 +3097,7 @@ void cdrom_init(const char* cue_path) {
     /* Beetle: a disc spins up into DS_PAUSED with the pickup at sector 0. */
     drive_head_lba = 0;
     drive_paused = 1;
+    seek_spread_state = CDROM_SEEK_SPREAD_SEED;
     last_sector_header_stale = 0;
     last_sector_size = 0;
     last_sector_frame = 0;
@@ -3861,6 +3891,8 @@ static int cdrom_snap_emit(PstW *w, int extended) {
         WU(0x41464443u); /* CDFA: XA output resampler, continuous across sectors */
         W8(s_xa_rs.valid); WI(s_xa_rs.phase);
         WI(s_xa_rs.prev[0]); WI(s_xa_rs.prev[1]);
+        WU(0x42464443u); /* CDFB: seek spread generator */
+        WU(seek_spread_state);
     }
 
 #undef W8
@@ -3943,6 +3975,7 @@ static int cdrom_snap_parse(PstR *r) {
     RU(u); RI(drive_head_lba); R8(drive_paused);
     RU(u); R8(s_xa_rs.valid); RI(s_xa_rs.phase);
     RI(s_xa_rs.prev[0]); RI(s_xa_rs.prev[1]);
+    RU(u); RU(seek_spread_state);
 
 #undef R8
 #undef RI
@@ -4018,6 +4051,9 @@ int cdrom_snapshot_validate(const uint8_t *p, uint32_t len) {
         !pst_r_i32(&r, &rs_prev_l) || rs_prev_l < INT16_MIN || rs_prev_l > INT16_MAX ||
         !pst_r_i32(&r, &rs_prev_r) || rs_prev_r < INT16_MIN || rs_prev_r > INT16_MAX)
         return 0;
+    uint32_t spread;
+    if (!pst_r_u32(&r, &magic) || magic != 0x42464443u ||
+        !pst_r_u32(&r, &spread) || spread == 0) return 0;
     return r.p == r.end;
 }
 

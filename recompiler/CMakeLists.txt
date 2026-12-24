@@ -400,7 +400,7 @@ if(BUILD_TESTING)
         target_compile_options(disc_identity_test PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
-        target_link_libraries(disc_identity_test PRIVATE chdr-static)
+        target_link_libraries(disc_identity_test PRIVATE chdr-static recomp-mod-core::hash)
         include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/psx_sha256_file.cmake")
         psxrecomp_sha256_file(disc_identity_test)
         add_test(NAME disc_identity_test COMMAND disc_identity_test)
@@ -924,6 +924,11 @@ if(BUILD_TESTING)
         include src lib/fmt/include lib/toml11)
     target_link_libraries(select_shortcuts_config_test PRIVATE fmt)
     add_test(NAME select_shortcuts_config_test COMMAND select_shortcuts_config_test)
+    add_executable(controller_slots_test
+        tests/controller_slots_test.cpp src/config_loader.cpp src/ps1_exe_parser.cpp)
+    target_include_directories(controller_slots_test PRIVATE include src lib/fmt/include lib/toml11)
+    target_link_libraries(controller_slots_test PRIVATE fmt)
+    add_test(NAME controller_slots_test COMMAND controller_slots_test)
     add_executable(negcon_settings_test tests/negcon_settings_test.cpp src/config_loader.cpp src/ps1_exe_parser.cpp)
     target_include_directories(negcon_settings_test PRIVATE include src lib/fmt/include lib/toml11)
     target_link_libraries(negcon_settings_test PRIVATE fmt)
@@ -1466,7 +1471,6 @@ if(BUILD_TESTING)
                 collect_game_misses
                 cursor_writers
                 disc_companion
-                duckstation_oracle
                 fp_identity
                 gpu_frame
                 menu_scan
@@ -1686,6 +1690,32 @@ if(BUILD_TESTING)
                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
             set_tests_properties(${_t} PROPERTIES DISABLED TRUE)
         endforeach()
+
+        # ---- tests whose inputs a4160b8d removed: DISABLED (#1145) ----------
+        # a4160b8d ("Finish PSX closeout fixes and remove retired setup paths")
+        # deleted the scripts and inputs below but kept their registrations,
+        # so each failed with "No such file or directory". They stay registered
+        # and visible in `ctest -N` until someone restores the coverage or
+        # retires the registration on purpose.
+        #
+        #   bios_selection_guards, codegen_host_bios_stems,
+        #   codegen_host_toolchain_keep_pack, codegen_host_toolchain_steps,
+        #   codegen_host_disc_cfg_handoff    runtime/tests/test_<name>.py
+        #   bios_module_build, bios_module_codegen_hash,
+        #   tcc_module_include_dir           tools/bios_module_build.py
+        #   cli_project_packaging            tools/new_project_layout/
+        #                                    templates/CMakeLists.txt.in
+        set_tests_properties(
+            bios_selection_guards
+            codegen_host_bios_stems
+            codegen_host_toolchain_keep_pack
+            codegen_host_toolchain_steps
+            codegen_host_disc_cfg_handoff
+            bios_module_build
+            bios_module_codegen_hash
+            tcc_module_include_dir
+            cli_project_packaging
+            PROPERTIES DISABLED TRUE)
     endif()
 endif()
 
@@ -1710,6 +1740,11 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND AND CMAKE_C_COMPILER_ID STREQUAL 
     add_test(NAME interp_refused_game_text
         COMMAND ${Python3_EXECUTABLE}
             "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/tests/test_interp_refused_game_text.py"
+            --cc ${CMAKE_C_COMPILER})
+    # Calls inside such text do not nest a host frame per guest call.
+    add_test(NAME interp_refused_text_call
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/tests/test_interp_refused_text_call.py"
             --cc ${CMAKE_C_COMPILER})
 endif()
 

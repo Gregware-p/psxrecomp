@@ -419,6 +419,9 @@ void psx_mod_tag_widescreen_repeat_quad(uint32_t prim);
  * activation. The getter returns enabled and the stored values. */
 void psx_mod_set_widescreen_view_reveal(int enabled, int32_t avail_left,
                                         int32_t avail_right);
+/* Opt a bounded tile view into extending its outer sprite columns through
+ * unused side margins. Does not rescale the original picture or polygons. */
+void psx_mod_set_widescreen_edge_stretch(int enabled);
 int psx_mod_widescreen_view_reveal(int32_t *avail_left, int32_t *avail_right);
 /* Presentation-only side shutters over a native-wide present. open_q16 = 65536
  * shows the full wide frame, 0 covers everything outside the centred 4:3 area
@@ -750,10 +753,13 @@ int psx_mod_set_fixed_display_aspect(uint32_t numerator,
  * Removes the same number of scanlines at each edge before the final fit.
  * Does not change the guest display registers or the rendering surface. */
 int psx_mod_set_43_vertical_trim(unsigned lines_per_edge);
+/* Same scanout crop across both base and expanded views, so switching
+ * widescreen changes only the horizontal extent of gameplay. */
+int psx_mod_set_vertical_trim(unsigned lines_per_edge);
 /*
  * Request resize-driven widescreen, capped at the supplied maximum aspect.
  * Pass (0, 0) for Fit to window with no upper aspect limit. Both modes retain
- * the native 4:3 minimum; a single zero is invalid.
+ * the selected base picture as the minimum. A single zero is invalid.
  * The current fixed aspect continues to shape the initial game window, so a
  * plugin may select that first with psx_mod_set_fixed_display_aspect().
  */
@@ -1186,6 +1192,9 @@ uint32_t psx_mod_render_pass_frame(struct CPUState* cpu,
 int psx_mod_run_guest_span(struct CPUState* cpu, uint32_t start_pc,
                            uint32_t stop_pc);
 int psx_mod_set_auto_skip_fmv(int enabled);
+/* Show the frame rate and game speed readout from the start of the session
+ * (1), or leave it to the hotkey (0). Host presentation only. */
+void psx_mod_set_fps_counter(int enabled);
 /*
  * Draw still artwork behind the game image in OpenGL letterbox/pillarbox
  * margins. The image path is an owner-selected mod resource; with no enabled
@@ -1216,6 +1225,14 @@ int psx_mod_set_bezel_artwork(const char* path);
  */
 int psx_mod_set_load_acceleration(uint32_t wall_clock_multiplier,
                                   uint32_t release_frames);
+
+/*
+ * Say that this session's plugin serves loads from memory. A seek for data the
+ * game still asks of the drive then takes no disc time. A plugin that
+ * prepares its data with mod_resident.h need not call it; one with a cache of
+ * its own must, from its activation callback.
+ */
+void psx_mod_declare_loading_service(void);
 
 /*
  * Select guest-visible CD timing for a game-owned loading feature. divisor

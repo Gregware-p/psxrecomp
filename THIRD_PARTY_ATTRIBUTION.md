@@ -41,6 +41,13 @@ The archive also carries libchdr's own bundled decompressors — Zstandard
 built from the same pinned tree; `WITH_SYSTEM_ZLIB`/`WITH_SYSTEM_ZSTD` are
 forced OFF so the disc decoder cannot change with the host's packages.
 
+## bzip2 - disc-image decompressor
+
+[bzip2 1.0.8](https://sourceware.org/bzip2/) by Julian Seward has a BSD-style
+licence. recomp-image-core carries its source archive and links it for the
+compressed formats of other consoles that the shared image reader also opens.
+The notice ships as `runtime/licenses/bzip2-NOTICES.txt`.
+
 ## libjuice — ICE transport for netplay
 
 [libjuice](https://github.com/paullouisageneau/libjuice) by Paul-Louis Ageneau
@@ -67,6 +74,19 @@ ship in `runtime/licenses/libwebp-NOTICES.txt`, which release packagers carry
 into `licenses/`. Developers can use the verified archive or an explicit
 `FETCHCONTENT_SOURCE_DIR_PSX_LIBWEBP` / `PSX_LIBWEBP_SOURCE_DIR` source override.
 PNG and JPEG continue to use the existing shared stb_image implementation.
+
+## LZ4 - HD texture preload
+
+The runtime builds the block implementation (`lib/lz4.c`) from
+[LZ4 1.10.0](https://github.com/lz4/lz4/releases/tag/v1.10.0) by Yann Collet
+under **BSD-2-Clause**. The release archive and SHA-256 are pinned in
+`third_party/deps.manifest`. Redistribute `runtime/licenses/lz4-LICENSE.txt`
+with binaries that include it. No DLL or command-line tool is required.
+
+`PSX_HD_TEXTURE_LZ4` defaults to ON. For offline builds, stage the archive
+with `tools/ci/vendor_deps.sh psx_lz4` or set `FETCHCONTENT_SOURCE_DIR_PSX_LZ4`
+to an extracted tree. Offline bundles without LZ4 and builds configured
+with `-DPSX_HD_TEXTURE_LZ4=OFF` retain uncompressed RGBA.
 
 ## xBR — edge-directed texture filter (Hyllian)
 
@@ -135,10 +155,10 @@ The unmodified xxHash header comes directly from upstream tag `v0.8.3`,
 `xxhash.h` (SHA-256
 `17973c0dc49d9854ca26caa191f0e12f7a424b68858d9a78de3860d959d85e4b`).
 Its BSD notice remains in the header and the separate notice files. The
-DuckStation-compatible filename parser, matching, PNG dumping and cache are
-independent psxrecomp implementations; no DuckStation implementation is
-included. Format observations and the upstream reference pin are recorded in
-[DUCKSTATION_TEXTURE_FORMAT.md](docs/DUCKSTATION_TEXTURE_FORMAT.md).
+hashed-name texture filename parser, matching, PNG dumping and cache are
+independent psxrecomp implementations; no emulator implementation is
+included. Format observations are recorded in
+[HASHED_TEXTURE_FORMAT.md](docs/HASHED_TEXTURE_FORMAT.md).
 
 ## TinyCC (TCC) — toolchain-free overlay compiler shipped to players
 

@@ -76,6 +76,10 @@ if(BUILD_TESTING)
     add_executable(pgxp_player_preferences_test tests/test_pgxp_player_preferences.c)
     target_include_directories(pgxp_player_preferences_test PRIVATE include)
     add_test(NAME pgxp_player_preferences_test COMMAND pgxp_player_preferences_test)
+    # The in-game menu's look rows as player settings (psxrecomp#1063).
+    add_executable(menu_look_choices_test tests/test_menu_look_choices.cpp)
+    target_include_directories(menu_look_choices_test PRIVATE include ../recompiler/src)
+    add_test(NAME menu_look_choices_test COMMAND menu_look_choices_test)
     if(PSX_RECOMP_UI AND EXISTS "${RECOMP_UI_ROOT}/src/recomp_launcher.h")
         add_executable(player_settings_provider_test tests/test_player_settings_provider.cpp
             ../recompiler/src/config_loader.cpp ../recompiler/src/ps1_exe_parser.cpp)
@@ -236,6 +240,11 @@ if(BUILD_TESTING)
     target_compile_features(atomic_file_write_test PRIVATE cxx_std_20)
     target_compile_features(atomic_file_write_test PRIVATE cxx_std_17)
     add_test(NAME atomic_file_write_test COMMAND atomic_file_write_test)
+
+    add_executable(host_data_dir_test tests/test_host_data_dir.cpp)
+    target_include_directories(host_data_dir_test PRIVATE include)
+    target_compile_features(host_data_dir_test PRIVATE cxx_std_17)
+    add_test(NAME host_data_dir_test COMMAND host_data_dir_test)
 
     add_executable(openxr_ready_state_test tests/test_openxr_ready_state.c)
     target_include_directories(openxr_ready_state_test PRIVATE include)
@@ -1048,13 +1057,19 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
                 --output "${CMAKE_CURRENT_BINARY_DIR}/gl-fsr-results")
         set_tests_properties(gl_fsr_test PROPERTIES
             LABELS "gpu;opengl;hardware" TIMEOUT 0 SKIP_RETURN_CODE 77)
+        set(_hd_lz4_args "")
+        if(TARGET psx_texture_lz4)
+            list(APPEND _hd_lz4_args
+                --lz4-include "$<TARGET_PROPERTY:psx_texture_lz4,INTERFACE_INCLUDE_DIRECTORIES>"
+                --lz4-library "$<TARGET_FILE:psx_texture_lz4>")
+        endif()
         add_test(NAME gl_hd_texture_pack_test
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gl_texture_filter.py"
                 --hd-pack --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_hd_texture_pack.c"
                 --cc "${CMAKE_C_COMPILER}" --cxx "${CMAKE_CXX_COMPILER}"
                 --webp-include "$<TARGET_PROPERTY:psx_texture_image_decode,PSX_WEBP_INCLUDE_DIR>"
-                --webp-decoder "$<TARGET_FILE:webpdecoder>"
+                --webp-decoder "$<TARGET_FILE:webpdecoder>" ${_hd_lz4_args}
                 --sdl-include "$<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>"
                 --sdl-library "$<TARGET_FILE:SDL3::SDL3-static>"
                 --output "${CMAKE_CURRENT_BINARY_DIR}/gl-hd-texture-results")
@@ -1327,6 +1342,22 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         SDL_MAIN_HANDLED
         $<$<BOOL:${PSX_SDL3}>:PSX_SDL3=1>)
     target_link_libraries(host_keymap_test PRIVATE ${PSX_SDL_LIBRARIES})
+
+    # One set of controller settings, applied before either launch path starts
+    # SDL's gamepads.
+    add_executable(host_controller_hints_test tests/test_host_controller_hints.c)
+    target_include_directories(host_controller_hints_test PRIVATE
+        include ${PSX_SDL_INCLUDE_DIRS})
+    target_compile_definitions(host_controller_hints_test PRIVATE
+        SDL_MAIN_HANDLED
+        $<$<BOOL:${PSX_SDL3}>:PSX_SDL3=1>)
+    target_link_libraries(host_controller_hints_test PRIVATE ${PSX_SDL_LIBRARIES})
+    add_test(NAME host_controller_hints_test COMMAND host_controller_hints_test)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME host_controller_hints_order
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_host_controller_hints_order.py)
+    endif()
     add_test(NAME host_keymap_test COMMAND host_keymap_test)
 
     add_executable(host_osd_wrap_test tests/test_host_osd_wrap.c)
@@ -1375,26 +1406,33 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         src/hd_texture_pack.cpp)
     target_include_directories(hd_texture_pack_test PRIVATE include)
     find_package(Threads REQUIRED)
-    target_link_libraries(hd_texture_pack_test PRIVATE Threads::Threads)
+    target_link_libraries(hd_texture_pack_test PRIVATE psx_texture_preload Threads::Threads)
     add_test(NAME hd_texture_pack_test COMMAND hd_texture_pack_test)
-    add_executable(duckstation_texture_pack_test
-        tests/test_duckstation_texture_pack.cpp
-        src/duckstation_texture_pack.cpp)
-    target_include_directories(duckstation_texture_pack_test PRIVATE include)
-    target_link_libraries(duckstation_texture_pack_test PRIVATE Threads::Threads)
-    target_link_libraries(duckstation_texture_pack_test PRIVATE psx_texture_image_decode)
-    add_test(NAME duckstation_texture_pack_test COMMAND duckstation_texture_pack_test)
+    add_executable(hashed_texture_pack_test
+        tests/test_hashed_texture_pack.cpp
+        src/hashed_texture_pack.cpp)
+    target_include_directories(hashed_texture_pack_test PRIVATE include)
+    target_link_libraries(hashed_texture_pack_test PRIVATE psx_texture_preload Threads::Threads)
+    target_link_libraries(hashed_texture_pack_test PRIVATE psx_texture_image_decode)
+    add_test(NAME hashed_texture_pack_test COMMAND hashed_texture_pack_test)
     # Exercise real discovery/decode (including its Unicode directory) with
     # char8_t enabled, as in newer default consumer compiler dialects (#823).
-    add_executable(duckstation_texture_pack_cpp20_test
-        tests/test_duckstation_texture_pack.cpp
-        src/duckstation_texture_pack.cpp)
-    target_include_directories(duckstation_texture_pack_cpp20_test PRIVATE include)
-    set_target_properties(duckstation_texture_pack_cpp20_test PROPERTIES
+    add_executable(hashed_texture_pack_cpp20_test
+        tests/test_hashed_texture_pack.cpp
+        src/hashed_texture_pack.cpp)
+    target_include_directories(hashed_texture_pack_cpp20_test PRIVATE include)
+    set_target_properties(hashed_texture_pack_cpp20_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-    target_link_libraries(duckstation_texture_pack_cpp20_test PRIVATE
-        Threads::Threads psx_texture_image_decode)
-    add_test(NAME duckstation_texture_pack_cpp20_test COMMAND duckstation_texture_pack_cpp20_test)
+    target_link_libraries(hashed_texture_pack_cpp20_test PRIVATE
+        Threads::Threads psx_texture_image_decode psx_texture_preload)
+    add_test(NAME hashed_texture_pack_cpp20_test COMMAND hashed_texture_pack_cpp20_test)
+    add_executable(texture_preload_test
+        tests/test_texture_preload.cpp
+        src/hd_texture_pack.cpp
+        src/hashed_texture_pack.cpp)
+    target_link_libraries(texture_preload_test PRIVATE
+        psx_texture_preload psx_texture_image_decode Threads::Threads)
+    add_test(NAME texture_preload_test COMMAND texture_preload_test)
     add_executable(texture_image_decode_test tests/test_texture_image_decode.cpp)
     target_link_libraries(texture_image_decode_test PRIVATE psx_texture_image_decode)
     add_test(NAME texture_image_decode_test COMMAND texture_image_decode_test
@@ -1735,6 +1773,27 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
     endif()
     add_test(NAME gpu_textured_dot_nw_shift_exec_test
              COMMAND gpu_textured_dot_nw_shift_exec_test)
+
+    # Gouraud vertex colours reach the software rasterizer with 8-bit channels.
+    add_executable(gpu_gouraud_colour_exec_test
+        tests/test_gpu_gouraud_colour_exec.c
+        src/gpu_sw_renderer.c
+        src/psx_video_timing.c
+        src/gpu_timeline.c)
+    target_include_directories(gpu_gouraud_colour_exec_test PRIVATE
+        include
+        src)
+    if(UNIX)
+        target_link_libraries(gpu_gouraud_colour_exec_test PRIVATE m)
+    endif()
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(gpu_gouraud_colour_exec_test PRIVATE
+            -ffunction-sections -fdata-sections)
+        target_link_options(gpu_gouraud_colour_exec_test PRIVATE
+            $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
+    endif()
+    add_test(NAME gpu_gouraud_colour_exec_test
+             COMMAND gpu_gouraud_colour_exec_test)
 
     # auto_ui_squash corrects untextured HUD fills with their textured frames.
     add_executable(ws_auto_ui_untextured_exec_test
@@ -2658,6 +2717,9 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
 
     add_executable(cdrom_read_seek_time_test tests/test_cdrom_read_seek_time.c)
     target_include_directories(cdrom_read_seek_time_test PRIVATE include src)
+    if(NOT WIN32)
+        target_link_libraries(cdrom_read_seek_time_test PRIVATE m)
+    endif()
     add_test(NAME cdrom_read_seek_time_test COMMAND cdrom_read_seek_time_test)
 
     add_executable(cdrom_read_motor_test tests/test_cdrom_read_motor.c)
@@ -3472,6 +3534,10 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         add_test(NAME mod_bezel_test
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_bezel.py)
+        add_test(NAME mod_fps_counter_test
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_fps_counter.py
+                         --cxx ${CMAKE_CXX_COMPILER})
         add_test(NAME rewind_toggle_combo_test
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rewind_toggle_combo.py)
@@ -3706,10 +3772,32 @@ elseif(NOT MSVC)
 endif()
 
 # Fixtures compiling the real mod runtime also need its read-only installer.
+# Symbols the real sio.c needs that its standalone tests do not all bring. One
+# symbol group per archive member: a test's own definition always wins.
+if(BUILD_TESTING)
+    add_library(sio_test_stubs STATIC
+        tests/sio_stubs/latency_ring_stub.c
+        tests/sio_stubs/host_read_stub.c
+        tests/sio_stubs/memcard_debug_stub.c)
+    target_include_directories(sio_test_stubs PRIVATE include)
+    foreach(fixture
+            sio_dualshock_p2_p3_test sio_dualshock_config_replies_test
+            sio_card_irq_integrity_test sio_digital_command_test
+            sio_digital_command_multitap_test sio_digital_command_dual_multitap_test
+            sio_port_swap_1p_test sio_port_swap_2p_test sio_port_swap_5p_test
+            sio_dualshock_rumble_test sio_jogcon_protocol_test
+            sio_guncon_p2_test sio_guncon_p5_test sio_mouse_p2_test sio_mouse_p5_test
+            sio_negcon_protocol_test sio_negcon_protocol_multitap_test
+            psx_pad_apply_test sio_spu_istat_ownership_test sio_card_protocol_test)
+        if(TARGET ${fixture})
+            target_link_libraries(${fixture} PRIVATE sio_test_stubs)
+        endif()
+    endforeach()
+endif()
 if(BUILD_TESTING)
     foreach(fixture pgxp_session_test pgxp_session_hooks_test mod_runtime_test netplay_view_mods_test mod_runtime_cache_test mod_resident_test)
-        target_sources(${fixture} PRIVATE src/texture_pack_install.cpp src/duckstation_texture_pack.cpp tests/texture_install_stb.cpp)
-        target_link_libraries(${fixture} PRIVATE psx_texture_image_decode Threads::Threads)
+        target_sources(${fixture} PRIVATE src/texture_pack_install.cpp src/hashed_texture_pack.cpp tests/texture_install_stb.cpp)
+        target_link_libraries(${fixture} PRIVATE psx_texture_image_decode psx_texture_preload Threads::Threads)
     endforeach()
 endif()
 

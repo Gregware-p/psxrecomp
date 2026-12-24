@@ -1,5 +1,5 @@
 #include "psx_path_utf8.h"
-#include "duckstation_texture_pack.h"
+#include "hashed_texture_pack.h"
 #include "texture_image_decode.h"
 #include "texture_pack_preload.hpp"
 #define XXH_INLINE_ALL
@@ -95,24 +95,24 @@ bool dimensions(const std::string& s, uint16_t& w, uint16_t& h) {
     return at != std::string::npos && number(s.substr(0, at), w) &&
            number(s.substr(at + 1), h) && w && h;
 }
-bool valid_key(const DuckTextureKey& k) {
-    if (k.kind > DUCK_TEXTURE_PAGE || k.depth > 2 || k.semitransparent > 1 ||
+bool valid_key(const HashedTextureKey& k) {
+    if (k.kind > HASHED_TEXTURE_PAGE || k.depth > 2 || k.semitransparent > 1 ||
         !k.source_width_words || k.source_width_words > 1024 || !k.source_height ||
         k.source_height > 512 || !k.width || !k.height) return false;
     const unsigned ppw = expansion(k.depth);
     if (k.offset_x % ppw || k.width % ppw ||
         unsigned(k.offset_x) + k.width > unsigned(k.source_width_words) * ppw ||
         unsigned(k.offset_y) + k.height > k.source_height) return false;
-    if (k.kind == DUCK_TEXTURE_PAGE && (k.source_width_words != 256 / ppw ||
+    if (k.kind == HASHED_TEXTURE_PAGE && (k.source_width_words != 256 / ppw ||
         k.source_height != 256 || unsigned(k.offset_x) + k.width > 256 ||
         unsigned(k.offset_y) + k.height > 256)) return false;
     if (k.depth < 2 && (k.palette_min > k.palette_max ||
         k.palette_max >= (k.depth == 0 ? 16 : 256))) return false;
     return k.depth < 2 || (!k.palette_hash && !k.palette_min && !k.palette_max);
 }
-std::string stem(const DuckTextureKey& k) {
+std::string stem(const HashedTextureKey& k) {
     char result[192];
-    if (!duck_texture_format_name(&k, result, sizeof(result))) return {};
+    if (!hashed_texture_format_name(&k, result, sizeof(result))) return {};
     return result;
 }
 bool query_rect(const HdTextureDrawQuery* q, Rect& r) {
@@ -141,10 +141,10 @@ uint64_t palette_hash(const HdTextureDrawQuery& q, unsigned first, unsigned last
     /* Compatibility with the pinned upstream behavior: range length is used,
      * but min does not offset the hashed palette pointer. */
     valid = true;
-    return duck_texture_hash_words_le(q.vram + q.clut_y * 1024 + q.clut_x, count);
+    return hashed_texture_hash_words_le(q.vram + q.clut_y * 1024 + q.clut_x, count);
 }
 
-struct Entry { DuckTextureKey key{}; std::string path; bool ambiguous = false; };
+struct Entry { HashedTextureKey key{}; std::string path; bool ambiguous = false; };
 struct Observation {
     Rect used{}; /* Original source-space native words. */
     std::array<uint16_t,256> palette{};
@@ -159,8 +159,8 @@ struct Source {
     uint64_t hash = 0;
     std::vector<uint16_t> words;
     std::vector<Observation> records;
-    DuckTexturePack* dump_owner = nullptr;
-    uint8_t kind = DUCK_TEXTURE_UPLOAD;
+    HashedTexturePack* dump_owner = nullptr;
+    uint8_t kind = HASHED_TEXTURE_UPLOAD;
     bool used = false;
     bool dump_dirty = false;
 };
@@ -175,10 +175,10 @@ struct PageGroup {
 struct MatchCache {
     HdTextureDrawQuery query;
     int st, status;
-    std::vector<DuckTextureMatch> results;
+    std::vector<HashedTextureMatch> results;
 };
-struct Image { std::vector<uint8_t> rgba; uint32_t w = 0, h = 0; };
-struct Lease { std::shared_ptr<Image> image; };
+using psx_texpreload::Image;
+using psx_texpreload::Lease;
 enum class DecodeStatus { Queued, Loading, Ready, Failed };
 struct Decode {
     DecodeStatus status = DecodeStatus::Queued;
@@ -224,6 +224,7 @@ bool publish_exclusive(const fs::path& temp, const fs::path& target) {
 }
 
 struct Worker {
+    std::mutex preload_mutex;
     mutable std::mutex mutex;
     std::condition_variable wake;
     std::unordered_map<uint64_t, Decode> decoded;
@@ -250,7 +251,7 @@ struct Worker {
                 if (it->second.status == DecodeStatus::Ready && !it->second.pinned &&
                     (candidate == decoded.end() || it->second.use < candidate->second.use)) candidate = it;
             if (candidate == decoded.end()) break;
-            used -= candidate->second.image->rgba.size();
+            used -= candidate->second.image->pixels.size();
             ++decode_evictions;
             decoded.erase(candidate);
         }
@@ -290,17 +291,17 @@ void worker_main(Worker* w) {
                     DecodedTextureImage decoded; std::string error;
                     if (input.read(reinterpret_cast<char*>(encoded.data()), length) &&
                         texture_image_decode(encoded.data(),encoded.size(),budget,decoded,error)) {
-                        image = std::make_shared<Image>(); image->w = decoded.width; image->h = decoded.height;
-                        image->rgba = std::move(decoded.rgba);
+                        image = std::make_shared<Image>(); image->width = decoded.width; image->height = decoded.height;
+                        image->pixels = std::move(decoded.rgba);
                     }
                 }
             } catch (...) { image.reset(); }
             std::lock_guard<std::mutex> lock(w->mutex);
             auto it = w->decoded.find(id);
             if (it == w->decoded.end()) continue;
-            if (image) w->evict(image->rgba.size());
-            if (!image || w->used + image->rgba.size() > w->budget) { it->second.status = DecodeStatus::Failed; continue; }
-            w->used += image->rgba.size(); it->second.image = std::move(image);
+            if (image) w->evict(image->pixels.size());
+            if (!image || w->used + image->pixels.size() > w->budget) { it->second.status = DecodeStatus::Failed; continue; }
+            w->used += image->pixels.size(); it->second.image = std::move(image);
             ++w->decoded_images;
             it->second.status = DecodeStatus::Ready; it->second.use = ++w->tick;
         } else {
@@ -318,7 +319,7 @@ void worker_main(Worker* w) {
                 bool success = false;
                 try {
                     std::lock_guard<std::mutex> write_lock(png_writer_mutex);
-                    success = png_write_rgba(file,dump.image->rgba.data(),dump.image->w,dump.image->h) != 0;
+                    success = png_write_rgba(file,dump.image->pixels.data(),dump.image->width,dump.image->height) != 0;
                 } catch (...) { std::fclose(file); throw; }
                 if (std::fclose(file) != 0 || !success) throw std::runtime_error("cannot write texture dump PNG");
                 publish_exclusive(temporary,dump.path);
@@ -333,7 +334,7 @@ void worker_main(Worker* w) {
             }
             {
                 std::lock_guard<std::mutex> lock(w->mutex);
-                w->dump_bytes -= dump.image->rgba.size(); w->dump_busy = false;
+                w->dump_bytes -= dump.image->pixels.size(); w->dump_busy = false;
             }
             w->wake.notify_all();
         }
@@ -341,7 +342,7 @@ void worker_main(Worker* w) {
 }
 } // namespace
 
-struct DuckTexturePack {
+struct HashedTexturePack {
     std::string root, diagnostic;
     mutable std::string reported_diagnostic;
     fs::path replacements, dumps;
@@ -358,7 +359,7 @@ struct DuckTexturePack {
     std::vector<RectHash> rect_cache;
     std::vector<MatchCache> match_cache;
     std::shared_ptr<DumpHistory> dump_history = std::make_shared<DumpHistory>();
-    DuckTextureConfig config{0,0,0,16,16,128,128,0,0,0,1,0,1,0,0};
+    HashedTextureConfig config{0,0,0,16,16,128,128,0,0,0,1,0,1,0,0};
     size_t snapshot_bytes = 0, palette_records = 0;
     size_t queued_dumps = 0;
     size_t snapshot_budget = kMaxSnapshots, rect_cache_limit = kMaxRectCache;
@@ -372,12 +373,25 @@ struct DuckTexturePack {
     Worker worker;
 };
 
+int psx_texpreload::acquire_source(HashedTexturePack* pack, uint64_t id,
+                                   std::shared_ptr<const Image>& source) {
+    Worker& w = pack->worker;
+    std::lock_guard<std::mutex> lock(w.mutex);
+    const auto it = w.decoded.find(id);
+    if (it == w.decoded.end()) return HD_TEXTURE_LOOKUP_NONE;
+    if (it->second.status != DecodeStatus::Ready)
+        return it->second.status == DecodeStatus::Failed ? HD_TEXTURE_LOOKUP_ERROR : HD_TEXTURE_LOOKUP_NONE;
+    source = it->second.image;
+    it->second.use = ++w.tick;
+    return HD_TEXTURE_LOOKUP_FOUND;
+}
+
 namespace {
-void note(DuckTexturePack& p, const std::string& s) {
+void note(HashedTexturePack& p, const std::string& s) {
     ++p.ignored;
     if (p.diagnostic.size() < 2048) p.diagnostic += (p.diagnostic.empty() ? "" : "; ") + s;
 }
-void add_entry(DuckTexturePack& p, const DuckTextureKey& key, const fs::path& path) {
+void add_entry(HashedTexturePack& p, const HashedTextureKey& key, const fs::path& path) {
     const std::string name = stem(key);
     auto previous = p.by_name.find(name);
     if (previous != p.by_name.end()) {
@@ -387,7 +401,7 @@ void add_entry(DuckTexturePack& p, const DuckTextureKey& key, const fs::path& pa
     }
     if (p.entries.size() >= kMaxEntries) throw std::runtime_error("texture replacement entry limit (262144) exceeded");
     p.by_name.emplace(name, p.entries.size());
-    if (key.kind == DUCK_TEXTURE_UPLOAD) p.uploads_by_hash[key.depth][key.source_hash].push_back(p.entries.size());
+    if (key.kind == HASHED_TEXTURE_UPLOAD) p.uploads_by_hash[key.depth][key.source_hash].push_back(p.entries.size());
     else {
         const uint64_t geometry = (uint64_t(key.offset_x) << 48) | (uint64_t(key.offset_y) << 32) |
                                   (uint64_t(key.width) << 16) | key.height;
@@ -397,10 +411,10 @@ void add_entry(DuckTexturePack& p, const DuckTextureKey& key, const fs::path& pa
     }
     p.entries.push_back({key, psx_path::utf8(path), false});
 }
-uint64_t cached_hash(DuckTexturePack& p, const HdTextureDrawQuery& q, Rect r) {
+uint64_t cached_hash(HashedTexturePack& p, const HdTextureDrawQuery& q, Rect r) {
     for (const auto& saved : p.rect_cache)
         if (saved.vram == q.vram && saved.rect.x == r.x && saved.rect.y == r.y && saved.rect.w == r.w && saved.rect.h == r.h) return saved.hash;
-    const uint64_t value = duck_texture_hash_rect(q.vram, q.vram_word_count, r.x, r.y, r.w, r.h);
+    const uint64_t value = hashed_texture_hash_rect(q.vram, q.vram_word_count, r.x, r.y, r.w, r.h);
     if (p.rect_cache_limit) {
         if (p.rect_cache.size() >= p.rect_cache_limit) p.rect_cache.erase(p.rect_cache.begin());
         p.rect_cache.push_back({r, value, q.vram});
@@ -418,15 +432,15 @@ bool image_extension(const fs::path& path) {
     const std::string ext = lower(psx_path::utf8(path.extension()));
     return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
 }
-bool option(DuckTexturePack& p, const std::string& key, const std::string& value) {
-    const std::pair<const char*,uint16_t DuckTextureConfig::*> integers[] = {
-        {"MaxVRAMWriteSplits",&DuckTextureConfig::max_vram_write_splits},
-        {"MaxVRAMWriteCoalesceWidth",&DuckTextureConfig::max_vram_write_coalesce_width},
-        {"MaxVRAMWriteCoalesceHeight",&DuckTextureConfig::max_vram_write_coalesce_height},
-        {"DumpTextureWidthThreshold",&DuckTextureConfig::texture_dump_width_threshold},
-        {"DumpTextureHeightThreshold",&DuckTextureConfig::texture_dump_height_threshold},
-        {"DumpVRAMWriteWidthThreshold",&DuckTextureConfig::vram_write_dump_width_threshold},
-        {"DumpVRAMWriteHeightThreshold",&DuckTextureConfig::vram_write_dump_height_threshold}
+bool option(HashedTexturePack& p, const std::string& key, const std::string& value) {
+    const std::pair<const char*,uint16_t HashedTextureConfig::*> integers[] = {
+        {"MaxVRAMWriteSplits",&HashedTextureConfig::max_vram_write_splits},
+        {"MaxVRAMWriteCoalesceWidth",&HashedTextureConfig::max_vram_write_coalesce_width},
+        {"MaxVRAMWriteCoalesceHeight",&HashedTextureConfig::max_vram_write_coalesce_height},
+        {"DumpTextureWidthThreshold",&HashedTextureConfig::texture_dump_width_threshold},
+        {"DumpTextureHeightThreshold",&HashedTextureConfig::texture_dump_height_threshold},
+        {"DumpVRAMWriteWidthThreshold",&HashedTextureConfig::vram_write_dump_width_threshold},
+        {"DumpVRAMWriteHeightThreshold",&HashedTextureConfig::vram_write_dump_height_threshold}
     };
     for (const auto& item : integers) if (key == item.first) {
         uint16_t parsed = 0;
@@ -434,15 +448,15 @@ bool option(DuckTexturePack& p, const std::string& key, const std::string& value
         else note(p,"invalid config.yaml integer: " + key);
         return true;
     }
-    const std::pair<const char*,uint8_t DuckTextureConfig::*> booleans[] = {
-        {"DumpTexturePages",&DuckTextureConfig::dump_texture_pages},
-        {"DumpFullTexturePages",&DuckTextureConfig::dump_full_texture_pages},
-        {"DumpTextureForceAlphaChannel",&DuckTextureConfig::dump_texture_force_alpha_channel},
-        {"DumpVRAMWriteForceAlphaChannel",&DuckTextureConfig::dump_vram_write_force_alpha_channel},
-        {"DumpC16Textures",&DuckTextureConfig::dump_c16_textures},
-        {"ReducePaletteRange",&DuckTextureConfig::reduce_palette_range},
-        {"ConvertCopiesToWrites",&DuckTextureConfig::convert_copies_to_writes},
-        {"ReplacementScaleLinearFilter",&DuckTextureConfig::replacement_scale_linear_filter}
+    const std::pair<const char*,uint8_t HashedTextureConfig::*> booleans[] = {
+        {"DumpTexturePages",&HashedTextureConfig::dump_texture_pages},
+        {"DumpFullTexturePages",&HashedTextureConfig::dump_full_texture_pages},
+        {"DumpTextureForceAlphaChannel",&HashedTextureConfig::dump_texture_force_alpha_channel},
+        {"DumpVRAMWriteForceAlphaChannel",&HashedTextureConfig::dump_vram_write_force_alpha_channel},
+        {"DumpC16Textures",&HashedTextureConfig::dump_c16_textures},
+        {"ReducePaletteRange",&HashedTextureConfig::reduce_palette_range},
+        {"ConvertCopiesToWrites",&HashedTextureConfig::convert_copies_to_writes},
+        {"ReplacementScaleLinearFilter",&HashedTextureConfig::replacement_scale_linear_filter}
     };
     for (const auto& item : booleans) if (key == item.first) {
         const std::string parsed = lower(value);
@@ -461,7 +475,7 @@ bool option(DuckTexturePack& p, const std::string& key, const std::string& value
     }
     return false;
 }
-void load_config(DuckTexturePack& p, const fs::path& path) {
+void load_config(HashedTexturePack& p, const fs::path& path) {
     std::error_code ec;
     if (!fs::exists(path, ec)) return;
     if (fs::file_size(path, ec) > 1024 * 1024 || ec) { note(p, "config.yaml exceeds 1 MiB"); return; }
@@ -481,8 +495,8 @@ void load_config(DuckTexturePack& p, const fs::path& path) {
             continue;
         }
         if (!aliases) { note(p,"unsupported nested config.yaml option: " + key); continue; }
-        DuckTextureKey parsed{};
-        if (!duck_texture_parse_name(key.c_str(), &parsed)) { note(p, "invalid alias key"); continue; }
+        HashedTextureKey parsed{};
+        if (!hashed_texture_parse_name(key.c_str(), &parsed)) { note(p, "invalid alias key"); continue; }
         if (value == "|" || value == "|-" || value == ">" || value == ">-") {
             if (!std::getline(file, line) || line.find_first_not_of(" \t") < 4) { note(p, "unsupported alias block"); continue; }
             value = trim(line);
@@ -509,12 +523,12 @@ uint64_t snapshot_hash(const Source& source, Rect crop) {
     }
     return XXH3_64bits_digest(&state);
 }
-bool enqueue_dump(DuckTexturePack& p, const std::string& name, std::shared_ptr<Image> image) {
+bool enqueue_dump(HashedTexturePack& p, const std::string& name, std::shared_ptr<Image> image) {
     if (p.dump_history->names.count(name)) return true;
     Worker& w = p.worker;
     std::unique_lock<std::mutex> lock(w.mutex);
     if (!w.thread.joinable()) w.thread = std::thread(worker_main,&w);
-    const size_t bytes = image->rgba.size();
+    const size_t bytes = image->pixels.size();
     w.wake.wait(lock,[&] { return !w.dump_error.empty() ||
         (w.dump_queue.size() < kMaxDumpQueue && w.dump_bytes+bytes <= kMaxDumpBytes); });
     if (!w.dump_error.empty()) { p.lifecycle_error = w.dump_error; return false; }
@@ -528,20 +542,20 @@ bool enqueue_dump(DuckTexturePack& p, const std::string& name, std::shared_ptr<I
     w.wake.notify_one();
     return true;
 }
-bool finalize_source(DuckTexturePack& p, Source& source, bool keep_observations = false) {
+bool finalize_source(HashedTexturePack& p, Source& source, bool keep_observations = false) {
     if (source.dump_owner != &p) return true;
     bool success = true;
     for (const Observation& record : source.records) {
         const unsigned ppw = expansion(record.depth);
         Rect crop = record.used;
-        if (source.kind == DUCK_TEXTURE_PAGE && p.config.dump_full_texture_pages)
+        if (source.kind == HASHED_TEXTURE_PAGE && p.config.dump_full_texture_pages)
             crop = {0,0,source.rect.w,source.rect.h};
         if (record.depth == 2 && !p.config.dump_c16_textures) continue;
         if (crop.w*ppw < p.config.texture_dump_width_threshold || crop.h < p.config.texture_dump_height_threshold) continue;
-        DuckTextureKey key{};
+        HashedTextureKey key{};
         key.kind = source.kind; key.depth = record.depth;
         key.semitransparent = record.semi && !p.config.dump_texture_force_alpha_channel;
-        key.source_hash = source.kind == DUCK_TEXTURE_UPLOAD ? source.hash : snapshot_hash(source,crop);
+        key.source_hash = source.kind == HASHED_TEXTURE_UPLOAD ? source.hash : snapshot_hash(source,crop);
         key.source_width_words = static_cast<uint16_t>(source.rect.w);
         key.source_height = static_cast<uint16_t>(source.rect.h);
         key.offset_x = static_cast<uint16_t>(crop.x*ppw); key.offset_y = static_cast<uint16_t>(crop.y);
@@ -565,22 +579,22 @@ bool finalize_source(DuckTexturePack& p, Source& source, bool keep_observations 
                 maximum = std::min<unsigned>(maximum,record.palette_size-1);
                 /* Pinned upstream hashes the FIRST range-size entries, not an
                  * offset into the palette. Keep that wire-format quirk. */
-                key.palette_hash = duck_texture_hash_words_le(record.palette.data(),maximum-minimum+1);
+                key.palette_hash = hashed_texture_hash_words_le(record.palette.data(),maximum-minimum+1);
             }
             key.palette_min = static_cast<uint8_t>(minimum); key.palette_max = static_cast<uint8_t>(maximum);
         }
         const std::string name = stem(key);
         if (name.empty() || p.dump_history->names.count(name)) continue;
-        auto image = std::make_shared<Image>(); image->w = key.width; image->h = key.height;
-        image->rgba.resize(size_t(image->w)*image->h*4);
-        for (unsigned y = 0; y < image->h; ++y) for (unsigned x = 0; x < image->w; ++x) {
+        auto image = std::make_shared<Image>(); image->width = key.width; image->height = key.height;
+        image->pixels.resize(size_t(image->width)*image->height*4);
+        for (unsigned y = 0; y < image->height; ++y) for (unsigned x = 0; x < image->width; ++x) {
             uint16_t color = source.words[size_t(crop.y+y)*source.rect.w+crop.x+x/ppw];
             if (record.depth < 2) {
                 const unsigned bits = record.depth == 0 ? 4 : 8;
                 const unsigned index = (color>>((x%ppw)*bits))&(record.depth == 0 ? 15 : 255);
                 color = record.palette[index];
             }
-            uint8_t* pixel = image->rgba.data()+(size_t(y)*image->w+x)*4;
+            uint8_t* pixel = image->pixels.data()+(size_t(y)*image->width+x)*4;
             for (unsigned c = 0; c < 3; ++c) pixel[c] = static_cast<uint8_t>((((color>>(5*c))&31)*255+15)/31);
             pixel[3] = p.config.dump_texture_force_alpha_channel ? 255 : color == 0 ? 0 :
                 key.semitransparent && (color&0x8000) ? 143 : 255;
@@ -593,7 +607,7 @@ bool finalize_source(DuckTexturePack& p, Source& source, bool keep_observations 
     }
     return success;
 }
-void retire_unused(DuckTexturePack& p) {
+void retire_unused(HashedTexturePack& p) {
     /* One pass over the residency records, then one over the sources: this
      * runs on every VRAM write, and a per-source scan of up to kMaxUploads
      * records each cost ~140 ms a frame after a course load filled them. */
@@ -611,7 +625,7 @@ void retire_unused(DuckTexturePack& p) {
         p.snapshot_bytes -= (*it)->words.size()*sizeof(uint16_t); it = p.sources.erase(it);
     }
 }
-std::shared_ptr<Source> capture_source(DuckTexturePack& p, Rect rect, const uint16_t* vram, uint8_t kind) {
+std::shared_ptr<Source> capture_source(HashedTexturePack& p, Rect rect, const uint16_t* vram, uint8_t kind) {
     const size_t bytes = size_t(rect.w)*rect.h*sizeof(uint16_t);
     if (bytes > p.snapshot_budget) {
         p.lifecycle_error = "upload snapshot exceeds bounded authoring budget";
@@ -630,11 +644,11 @@ std::shared_ptr<Source> capture_source(DuckTexturePack& p, Rect rect, const uint
     source->words.resize(size_t(rect.w)*rect.h);
     for (unsigned y = 0; y < rect.h; ++y)
         std::copy_n(vram+(rect.y+y)*1024+rect.x,rect.w,source->words.data()+size_t(y)*rect.w);
-    source->hash = duck_texture_hash_words_le(source->words.data(),source->words.size());
+    source->hash = hashed_texture_hash_words_le(source->words.data(),source->words.size());
     p.snapshot_bytes += bytes; p.sources.push_back(source);
     return source;
 }
-bool record_usage(DuckTexturePack& p, Source& source, Rect global, const HdTextureDrawQuery& q, bool semi) {
+bool record_usage(HashedTexturePack& p, Source& source, Rect global, const HdTextureDrawQuery& q, bool semi) {
     source.used = true;
     Observation current{}; current.depth = q.depth; current.semi = semi;
     current.page_x = q.page_x; current.page_y = q.page_y;
@@ -644,7 +658,7 @@ bool record_usage(DuckTexturePack& p, Source& source, Rect global, const HdTextu
         if (q.clut_x >= 1024 || q.clut_x%16 || q.clut_y >= 512) return false;
         current.palette_size = static_cast<uint16_t>(std::min(q.depth == 0 ? 16u : 256u,1024u-q.clut_x));
         std::copy_n(q.vram+q.clut_y*1024+q.clut_x,current.palette_size,current.palette.data());
-        current.palette_hash = duck_texture_hash_words_le(current.palette.data(),current.palette_size);
+        current.palette_hash = hashed_texture_hash_words_le(current.palette.data(),current.palette_size);
     }
     for (Observation& previous : source.records) {
         if (previous.depth != current.depth || previous.palette_hash != current.palette_hash ||
@@ -671,7 +685,7 @@ bool record_usage(DuckTexturePack& p, Source& source, Rect global, const HdTextu
 } // namespace
 
 extern "C" {
-int duck_texture_parse_name(const char* filename, DuckTextureKey* out) {
+int hashed_texture_parse_name(const char* filename, HashedTextureKey* out) {
     if (!filename || !out) return 0;
     try {
         std::string text(filename);
@@ -687,9 +701,9 @@ int duck_texture_parse_name(const char* filename, DuckTextureKey* out) {
             parts.push_back(text.substr(begin, at - begin)); begin = at + 1;
         }
         if (parts.size() != 7 && parts.size() != 10) return 0;
-        DuckTextureKey k{};
-        if (parts[0] == "texupload") k.kind = DUCK_TEXTURE_UPLOAD;
-        else if (parts[0] == "texpage") k.kind = DUCK_TEXTURE_PAGE;
+        HashedTextureKey k{};
+        if (parts[0] == "texupload") k.kind = HASHED_TEXTURE_UPLOAD;
+        else if (parts[0] == "texpage") k.kind = HASHED_TEXTURE_PAGE;
         else return 0;
         std::string mode = parts[1];
         if (mode.size() > 2 && mode.substr(0, 2) == "ST") { k.semitransparent = 1; mode.erase(0, 2); }
@@ -714,9 +728,9 @@ int duck_texture_parse_name(const char* filename, DuckTextureKey* out) {
     } catch (...) { return 0; }
 }
 
-int duck_texture_format_name(const DuckTextureKey* k, char* out, size_t capacity) {
+int hashed_texture_format_name(const HashedTextureKey* k, char* out, size_t capacity) {
     if (!k || !out || !capacity || !valid_key(*k)) return 0;
-    const char* kind = k->kind == DUCK_TEXTURE_UPLOAD ? "texupload" : "texpage";
+    const char* kind = k->kind == HASHED_TEXTURE_UPLOAD ? "texupload" : "texpage";
     const char* mode = k->depth == 0 ? "P4" : k->depth == 1 ? "P8" : "C16";
     const char* st = k->semitransparent ? "ST" : "";
     int count;
@@ -730,7 +744,7 @@ int duck_texture_format_name(const DuckTextureKey* k, char* out, size_t capacity
     return count >= 0 && static_cast<size_t>(count) < capacity;
 }
 
-uint64_t duck_texture_hash_words_le(const uint16_t* words, size_t count) {
+uint64_t hashed_texture_hash_words_le(const uint16_t* words, size_t count) {
     if ((!words && count) || count > kWords) return 0;
     XXH3_state_t state;
     XXH3_64bits_reset(&state);
@@ -743,7 +757,7 @@ uint64_t duck_texture_hash_words_le(const uint16_t* words, size_t count) {
     }
     return XXH3_64bits_digest(&state);
 }
-uint64_t duck_texture_hash_rect(const uint16_t* vram, size_t count, uint16_t x, uint16_t y,
+uint64_t hashed_texture_hash_rect(const uint16_t* vram, size_t count, uint16_t x, uint16_t y,
                                uint16_t width, uint16_t height) {
     if (!vram || count < kWords || !valid_rect({x, y, width, height})) return 0;
     XXH3_state_t state; XXH3_64bits_reset(&state);
@@ -756,11 +770,11 @@ uint64_t duck_texture_hash_rect(const uint16_t* vram, size_t count, uint16_t x, 
     return XXH3_64bits_digest(&state);
 }
 
-int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* error, size_t capacity) {
+int hashed_texture_pack_create(const char* root, HashedTexturePack** out, char* error, size_t capacity) {
     if (out) *out = nullptr;
     if (!out || !root || !root[0]) { error_text(error, capacity, "texture pack root is unset"); return 0; }
     try {
-        auto p = std::make_unique<DuckTexturePack>();
+        auto p = std::make_unique<HashedTexturePack>();
         std::error_code ec; fs::path input = fs::absolute(fs::u8path(root), ec).lexically_normal();
         if (ec || (fs::exists(input, ec) && !fs::is_directory(input, ec))) {
             error_text(error, capacity, "texture pack root is not a directory"); return 0;
@@ -789,8 +803,8 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
         }
         std::sort(paths.begin(), paths.end());
         for (const auto& path : paths) {
-            DuckTextureKey k{};
-            if (duck_texture_parse_name(psx_path::utf8(path.filename()).c_str(), &k)) add_entry(*p, k, path);
+            HashedTextureKey k{};
+            if (hashed_texture_parse_name(psx_path::utf8(path.filename()).c_str(), &k)) add_entry(*p, k, path);
             else note(*p, "invalid or unsupported replacement filename");
         }
         load_config(*p, input / "config.yaml");
@@ -798,10 +812,10 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
     } catch (const std::exception& e) { error_text(error, capacity, e.what()); return 0; }
       catch (...) { error_text(error, capacity, "texture pack allocation failed"); return 0; }
 }
-void duck_texture_pack_destroy(DuckTexturePack* p) {
-    if (p) { duck_texture_pack_flush_dumps(p,nullptr,0); delete p; }
+void hashed_texture_pack_destroy(HashedTexturePack* p) {
+    if (p) { hashed_texture_pack_flush_dumps(p,nullptr,0); delete p; }
 }
-void duck_texture_pack_get_info(const DuckTexturePack* p, DuckTexturePackInfo* out) {
+void hashed_texture_pack_get_info(const HashedTexturePack* p, HashedTexturePackInfo* out) {
     if (!out) return;
     *out = {};
     if (p) {
@@ -820,12 +834,12 @@ void duck_texture_pack_get_info(const DuckTexturePack* p, DuckTexturePackInfo* o
         }
     }
 }
-void duck_texture_pack_get_config(const DuckTexturePack* p, DuckTextureConfig* out) { if (out) *out = p ? p->config : DuckTextureConfig{}; }
-int duck_texture_pack_linear_filter(const DuckTexturePack* p) { return p && p->config.replacement_scale_linear_filter; }
-uint64_t duck_texture_pack_revision(const DuckTexturePack* p) { return p ? p->revision : 0; }
-void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+void hashed_texture_pack_get_config(const HashedTexturePack* p, HashedTextureConfig* out) { if (out) *out = p ? p->config : HashedTextureConfig{}; }
+int hashed_texture_pack_linear_filter(const HashedTexturePack* p) { return p && p->config.replacement_scale_linear_filter; }
+uint64_t hashed_texture_pack_revision(const HashedTexturePack* p) { return p ? p->revision : 0; }
+void hashed_texture_pack_invalidate(HashedTexturePack* p, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     if (!p || !w || !h) return;
-    if (w > 1024 || h > 512) { duck_texture_pack_reset_tracking(p); return; }
+    if (w > 1024 || h > 512) { hashed_texture_pack_reset_tracking(p); return; }
     try {
     const unsigned px = x % 1024, py = y % 512;
     const unsigned w0 = std::min(unsigned(w), 1024 - px), h0 = std::min(unsigned(h), 512 - py);
@@ -906,14 +920,14 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
         p->uploads.clear(); p->pages.clear(); p->rect_cache.clear(); p->match_cache.clear();
     }
 }
-void duck_texture_pack_reset_tracking(DuckTexturePack* p) {
+void hashed_texture_pack_reset_tracking(HashedTexturePack* p) {
     if (!p) return;
-    const bool flushed = duck_texture_pack_flush_dumps(p,nullptr,0) >= 0;
+    const bool flushed = hashed_texture_pack_flush_dumps(p,nullptr,0) >= 0;
     p->uploads.clear(); p->pages.clear(); p->copy_updates.clear(); p->copy_pending = false;
     if (flushed) { p->sources.clear(); p->snapshot_bytes = 0; p->palette_records = 0; }
     p->rect_cache.clear(); p->match_cache.clear(); ++p->revision;
 }
-int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckTexturePack* source) {
+int hashed_texture_pack_copy_tracking(HashedTexturePack* destination, const HashedTexturePack* source) {
     if (!destination || !source) return 0;
     if (destination == source) return 1;
     try {
@@ -933,7 +947,7 @@ int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckText
         };
         for (auto& upload : uploads) upload.source = clone(upload.source);
         for (auto& page : pages) page.source = clone(page.source);
-        if (bytes > destination->snapshot_budget || duck_texture_pack_flush_dumps(destination,nullptr,0) < 0) return 0;
+        if (bytes > destination->snapshot_budget || hashed_texture_pack_flush_dumps(destination,nullptr,0) < 0) return 0;
         destination->uploads.swap(uploads);
         destination->pages.swap(pages); destination->sources.swap(sources);
         destination->snapshot_bytes = bytes; destination->palette_records = records;
@@ -945,10 +959,10 @@ int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckText
         return 1;
     } catch (...) { return 0; }
 }
-int duck_texture_pack_track_upload(DuckTexturePack* p, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+int hashed_texture_pack_track_upload(HashedTexturePack* p, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                                   const uint16_t* vram, size_t count) {
     if (!p) return 0;
-    duck_texture_pack_invalidate(p, x, y, w, h);
+    hashed_texture_pack_invalidate(p, x, y, w, h);
     if (!vram || count < kWords || !valid_rect({x,y,w,h})) return 0;
     try {
         const Rect written{x,y,w,h};
@@ -959,23 +973,23 @@ int duck_texture_pack_track_upload(DuckTexturePack* p, uint16_t x, uint16_t y, u
             if (!last.splits && !last.source->used && (vertical || horizontal)) {
                 const Rect combined = united(before,written);
                 p->uploads.pop_back(); retire_unused(*p);
-                auto merged = capture_source(*p,combined,vram,DUCK_TEXTURE_UPLOAD);
+                auto merged = capture_source(*p,combined,vram,HASHED_TEXTURE_UPLOAD);
                 if (!merged) return 0;
                 p->uploads.push_back({merged,combined,0}); p->match_cache.clear(); return 1;
             }
         }
-        auto captured = capture_source(*p,written,vram,DUCK_TEXTURE_UPLOAD);
+        auto captured = capture_source(*p,written,vram,HASHED_TEXTURE_UPLOAD);
         if (!captured) return 0;
         p->uploads.push_back({captured,written,0});
         p->match_cache.clear(); return 1;
     } catch (...) { return 0; }
 }
-int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, uint16_t dx, uint16_t dy,
+int hashed_texture_pack_begin_copy(HashedTexturePack* p, uint16_t sx, uint16_t sy, uint16_t dx, uint16_t dy,
                                   uint16_t w, uint16_t h, const uint16_t* vram, size_t count) {
     if (!p || !vram || count < kWords) return 0;
     p->copy_updates.clear(); p->copy_pending = false;
     const Rect destination{dx,dy,w,h};
-    if (!valid_rect({sx,sy,w,h}) || !valid_rect(destination)) { duck_texture_pack_invalidate(p,dx,dy,w,h); return 0; }
+    if (!valid_rect({sx,sy,w,h}) || !valid_rect(destination)) { hashed_texture_pack_invalidate(p,dx,dy,w,h); return 0; }
     try {
         if (p->config.convert_copies_to_writes) {
             for (const auto& upload : p->uploads) if (intersects(upload.active,destination)) {
@@ -987,17 +1001,17 @@ int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, u
                 return contains(upload.active,destination);
             }),p->uploads.end());
         }
-        duck_texture_pack_invalidate(p,dx,dy,w,h);
+        hashed_texture_pack_invalidate(p,dx,dy,w,h);
         p->copy_destination = destination; p->copy_pending = true;
         return 1;
     } catch (...) { p->copy_updates.clear(); return 0; }
 }
-int duck_texture_pack_end_copy(DuckTexturePack* p, const uint16_t* vram, size_t count) {
+int hashed_texture_pack_end_copy(HashedTexturePack* p, const uint16_t* vram, size_t count) {
     if (!p || !p->copy_pending || !vram || count < kWords) return 0;
     p->copy_pending = false;
     try {
         for (const auto& update : p->copy_updates) {
-            auto replacement = capture_source(*p,update.original,vram,DUCK_TEXTURE_UPLOAD);
+            auto replacement = capture_source(*p,update.original,vram,HASHED_TEXTURE_UPLOAD);
             if (!replacement) { p->copy_updates.clear(); return 0; }
             p->uploads.push_back({replacement,update.active,update.splits});
         }
@@ -1006,14 +1020,14 @@ int duck_texture_pack_end_copy(DuckTexturePack* p, const uint16_t* vram, size_t 
     } catch (...) { p->copy_updates.clear(); return 0; }
 }
 
-int duck_texture_pack_match(DuckTexturePack* p, const HdTextureDrawQuery* q, DuckTextureMatch* out) {
-    return duck_texture_pack_match_draw(p,q,0,out);
+int hashed_texture_pack_match(HashedTexturePack* p, const HdTextureDrawQuery* q, HashedTextureMatch* out) {
+    return hashed_texture_pack_match_draw(p,q,0,out);
 }
-int duck_texture_pack_match_draw(DuckTexturePack* p, const HdTextureDrawQuery* q, int st, DuckTextureMatch* out) {
+int hashed_texture_pack_match_draw(HashedTexturePack* p, const HdTextureDrawQuery* q, int st, HashedTextureMatch* out) {
     if (out) *out = {};
     if (!p || !q || !out) return HD_TEXTURE_LOOKUP_ERROR;
-    std::array<DuckTextureMatch,kMaxParts> parts{}; size_t count = 0;
-    const int status = duck_texture_pack_match_parts(p,q,st,parts.data(),parts.size(),&count);
+    std::array<HashedTextureMatch,kMaxParts> parts{}; size_t count = 0;
+    const int status = hashed_texture_pack_match_parts(p,q,st,parts.data(),parts.size(),&count);
     if (status != HD_TEXTURE_LOOKUP_FOUND) return status;
     size_t winner = size_t(-1);
     for (size_t i = 0; i < count; ++i) if (parts[i].clip_u <= q->u_first && parts[i].clip_v <= q->v_first &&
@@ -1024,8 +1038,8 @@ int duck_texture_pack_match_draw(DuckTexturePack* p, const HdTextureDrawQuery* q
     if (winner == size_t(-1)) return HD_TEXTURE_LOOKUP_NONE;
     *out = parts[winner]; return HD_TEXTURE_LOOKUP_FOUND;
 }
-int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery* q, int st,
-                                   DuckTextureMatch* output, size_t capacity, size_t* out_count) {
+int hashed_texture_pack_match_parts(HashedTexturePack* p, const HdTextureDrawQuery* q, int st,
+                                   HashedTextureMatch* output, size_t capacity, size_t* out_count) {
     if (out_count) *out_count = 0;
     if (!p || !q || !out_count || (!output && capacity)) return HD_TEXTURE_LOOKUP_ERROR;
     Rect wanted{}; if (!query_rect(q, wanted)) return HD_TEXTURE_LOOKUP_NONE;
@@ -1040,7 +1054,7 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery* 
             }
         }
         const unsigned ppw = expansion(q->depth);
-        std::vector<DuckTextureMatch> candidates;
+        std::vector<HashedTextureMatch> candidates;
         bool over_budget = false; size_t checked = 0;
         const auto consider = [&](size_t index, int u, int v, Rect surviving) {
             if (candidates.size() >= kMaxParts*4) { over_budget = true; return; }
@@ -1052,7 +1066,7 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery* 
             const int right = std::min({u+k.width,(int(surviving.x+surviving.w)-q->page_x)*int(ppw),int(q->u_last)+1});
             const int bottom = std::min({v+k.height,int(surviving.y+surviving.h)-q->page_y,int(q->v_last)+1});
             if (right <= left || bottom <= top) return;
-            DuckTextureMatch part{}; part.key = k; part.entry_id = index+1; part.replacement_path = e.path.c_str();
+            HashedTextureMatch part{}; part.key = k; part.entry_id = index+1; part.replacement_path = e.path.c_str();
             part.origin_u = u; part.origin_v = v; part.source_width = k.width; part.source_height = k.height;
             part.clip_u = left; part.clip_v = top; part.clip_width = static_cast<uint16_t>(right-left); part.clip_height = static_cast<uint16_t>(bottom-top);
             candidates.push_back(part);
@@ -1095,16 +1109,16 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery* 
             note(*p,"page candidate geometry/hash budget exceeded");
             p->geometry_limit_reported = true;
         }
-        const auto same_coverage = [](const DuckTextureMatch& a, const DuckTextureMatch& b) {
+        const auto same_coverage = [](const HashedTextureMatch& a, const HashedTextureMatch& b) {
             const auto& x = a.key; const auto& y = b.key;
             return x.kind == y.kind && x.depth == y.depth && x.source_hash == y.source_hash && x.palette_hash == y.palette_hash &&
                 x.palette_min == y.palette_min && x.palette_max == y.palette_max && a.origin_u == b.origin_u && a.origin_v == b.origin_v &&
                 a.source_width == b.source_width && a.source_height == b.source_height && a.clip_u == b.clip_u && a.clip_v == b.clip_v &&
                 a.clip_width == b.clip_width && a.clip_height == b.clip_height;
         };
-        std::vector<DuckTextureMatch> parts;
+        std::vector<HashedTextureMatch> parts;
         for (const auto& candidate : candidates) {
-            auto previous = std::find_if(parts.begin(),parts.end(),[&](const DuckTextureMatch& a) { return same_coverage(a,candidate); });
+            auto previous = std::find_if(parts.begin(),parts.end(),[&](const HashedTextureMatch& a) { return same_coverage(a,candidate); });
             if (previous == parts.end()) parts.push_back(candidate);
             else if (candidate.key.semitransparent == (st != 0) && previous->key.semitransparent != (st != 0)) *previous = candidate;
         }
@@ -1113,8 +1127,8 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery* 
         int status = over_budget || parts.size() > kMaxParts ? HD_TEXTURE_LOOKUP_ERROR : ambiguous ? HD_TEXTURE_LOOKUP_AMBIGUOUS :
             parts.empty() ? HD_TEXTURE_LOOKUP_NONE : HD_TEXTURE_LOOKUP_FOUND;
         if (status != HD_TEXTURE_LOOKUP_FOUND) parts.clear();
-        std::sort(parts.begin(),parts.end(),[](const DuckTextureMatch& a,const DuckTextureMatch& b) {
-            if (a.key.kind != b.key.kind) return a.key.kind == DUCK_TEXTURE_PAGE;
+        std::sort(parts.begin(),parts.end(),[](const HashedTextureMatch& a,const HashedTextureMatch& b) {
+            if (a.key.kind != b.key.kind) return a.key.kind == HASHED_TEXTURE_PAGE;
             const unsigned area_a = unsigned(a.source_width)*a.source_height, area_b = unsigned(b.source_width)*b.source_height;
             if (area_a != area_b) return area_a > area_b;
             if (a.entry_id != b.entry_id) return a.entry_id < b.entry_id;
@@ -1128,12 +1142,12 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery* 
         return status;
     } catch (...) { return HD_TEXTURE_LOOKUP_ERROR; }
 }
-void duck_texture_pack_set_decode_budget(DuckTexturePack* p, size_t bytes) {
+void hashed_texture_pack_set_decode_budget(HashedTexturePack* p, size_t bytes) {
     if (!p) return;
     std::lock_guard<std::mutex> lock(p->worker.mutex);
     p->worker.budget = bytes; p->worker.evict(0);
 }
-int duck_texture_pack_request_decode(DuckTexturePack* p, uint64_t id) {
+int hashed_texture_pack_request_decode(HashedTexturePack* p, uint64_t id) {
     if (!p || !id || id > p->entries.size() || p->entries[id-1].ambiguous) return HD_TEXTURE_LOOKUP_ERROR;
     try {
         Worker& w = p->worker; std::lock_guard<std::mutex> lock(w.mutex);
@@ -1151,7 +1165,7 @@ int duck_texture_pack_request_decode(DuckTexturePack* p, uint64_t id) {
                 if ((item->second.status == DecodeStatus::Ready || item->second.status == DecodeStatus::Failed) &&
                     !item->second.pinned && (victim == w.decoded.end() || item->second.use < victim->second.use)) victim = item;
             if (victim == w.decoded.end()) return HD_TEXTURE_LOOKUP_NONE;
-            if (victim->second.image) w.used -= victim->second.image->rgba.size();
+            if (victim->second.image) w.used -= victim->second.image->pixels.size();
             w.decoded.erase(victim);
         }
         if (!w.thread.joinable()) w.thread = std::thread(worker_main,&w);
@@ -1159,7 +1173,7 @@ int duck_texture_pack_request_decode(DuckTexturePack* p, uint64_t id) {
         w.wake.notify_one(); return HD_TEXTURE_LOOKUP_NONE;
     } catch (...) { return HD_TEXTURE_LOOKUP_ERROR; }
 }
-int duck_texture_pack_preload(DuckTexturePack* p, size_t max_bytes, unsigned max_threads,
+int hashed_texture_pack_preload(HashedTexturePack* p, size_t max_bytes, unsigned max_threads,
                               HdTexturePreloadResult* out) {
     HdTexturePreloadResult r{};
     if (out) *out = r;
@@ -1167,6 +1181,7 @@ int duck_texture_pack_preload(DuckTexturePack* p, size_t max_bytes, unsigned max
     try {
         namespace tp = psx_texpreload;
         Worker& w = p->worker;
+        std::lock_guard<std::mutex> preload(w.preload_mutex);
         std::vector<uint64_t> ids;
         size_t per_image = 0;
         {
@@ -1176,7 +1191,7 @@ int duck_texture_pack_preload(DuckTexturePack* p, size_t max_bytes, unsigned max
              * including earlier successful calls or publication prefixes. */
             for (const auto& item : w.decoded)
                 if (item.second.pinned && item.second.image)
-                    r.bytes += item.second.image->rgba.size();
+                    r.bytes += item.second.image->pixels.capacity();
             for (size_t i = 0; i < p->entries.size(); ++i) {
                 if (p->entries[i].ambiguous) continue;
                 ++r.requested;
@@ -1209,18 +1224,15 @@ int duck_texture_pack_preload(DuckTexturePack* p, size_t max_bytes, unsigned max
             TextureImageProbe probe; std::string error;
             if (!texture_image_probe(encoded.data(), encoded.size(), per_image, probe, error)) return;
             const size_t need = static_cast<size_t>(probe.width) * probe.height * 4u;
-            if (!budget.reserve(need)) { status[k] = tp::kOverBudget; return; }
-            struct Reservation {
-                tp::Budget& b; size_t n; bool keep = false;
-                ~Reservation() { if (!keep) b.release(n); }
-            } reservation{budget, need};
+            if (!budget.may_fit(need)) { status[k] = tp::kOverBudget; return; }
             DecodedTextureImage decoded;
             if (!texture_image_decode(encoded.data(), encoded.size(), need, decoded, error) ||
+                decoded.width != probe.width || decoded.height != probe.height ||
                 decoded.rgba.size() != need) return;
-            auto image = std::make_shared<Image>(); image->w = decoded.width; image->h = decoded.height;
-            image->rgba = std::move(decoded.rgba);
+            auto image = std::make_shared<Image>(); image->width = decoded.width; image->height = decoded.height;
+            image->pixels = std::move(decoded.rgba);
+            if (!image->pin(budget)) { status[k] = tp::kOverBudget; return; }
             images[k] = std::move(image);
-            reservation.keep = true;
             status[k] = tp::kLoaded;
         }));
         std::lock_guard<std::mutex> lock(w.mutex);
@@ -1234,13 +1246,13 @@ int duck_texture_pack_preload(DuckTexturePack* p, size_t max_bytes, unsigned max
                     it->second.status == DecodeStatus::Loading) continue;
             }
             const size_t previous_bytes = it != w.decoded.end() && it->second.image
-                ? it->second.image->rgba.size() : 0;
+                ? it->second.image->pixels.size() : 0;
             Decode entry;
             /* Prepare throwing metadata before touching an existing entry. */
             entry.path = p->entries[ids[k] - 1].path;
             entry.image = std::move(images[k]); entry.status = DecodeStatus::Ready;
             entry.pinned = true; entry.use = ++w.tick;
-            const size_t bytes = entry.image->rgba.size();
+            const size_t bytes = entry.image->pixels.capacity();
             if (it == w.decoded.end()) w.decoded.emplace(ids[k], std::move(entry));
             else it->second = std::move(entry);
             w.used -= previous_bytes;
@@ -1258,21 +1270,19 @@ int duck_texture_pack_preload(DuckTexturePack* p, size_t max_bytes, unsigned max
         return -1;
     }
 }
-int duck_texture_pack_acquire_decoded(DuckTexturePack* p, uint64_t id, DuckTexturePixels* out) {
+int hashed_texture_pack_acquire_decoded(HashedTexturePack* p, uint64_t id, HashedTexturePixels* out) {
     if (out) *out = {};
     if (!p || !out) return HD_TEXTURE_LOOKUP_ERROR;
     try {
-        Worker& w = p->worker; std::lock_guard<std::mutex> lock(w.mutex); const auto it = w.decoded.find(id);
-        if (it == w.decoded.end()) return HD_TEXTURE_LOOKUP_NONE;
-        if (it->second.status != DecodeStatus::Ready) return it->second.status == DecodeStatus::Failed ? HD_TEXTURE_LOOKUP_ERROR : HD_TEXTURE_LOOKUP_NONE;
-        auto* lease = new Lease{it->second.image}; it->second.use = ++w.tick;
-        out->lease = lease; out->rgba = lease->image->rgba.data(); out->width = lease->image->w;
-        out->height = lease->image->h; out->stride = out->width * 4; return HD_TEXTURE_LOOKUP_FOUND;
+        std::shared_ptr<const Image> image;
+        const int status = psx_texpreload::acquire_source(p, id, image);
+        if (status != HD_TEXTURE_LOOKUP_FOUND) return status;
+        return Lease::acquire(std::move(image), *out) ? HD_TEXTURE_LOOKUP_FOUND : HD_TEXTURE_LOOKUP_ERROR;
     } catch (...) { return HD_TEXTURE_LOOKUP_ERROR; }
 }
-void duck_texture_pixels_release(DuckTexturePixels* p) { if (p) { delete static_cast<Lease*>(p->lease); *p = {}; } }
+void hashed_texture_pixels_release(HashedTexturePixels* p) { if (p) { delete static_cast<Lease*>(p->lease); *p = {}; } }
 
-int duck_texture_pack_dump_draw(DuckTexturePack* p, const HdTextureDrawQuery* q, int st, char* error, size_t capacity) {
+int hashed_texture_pack_dump_draw(HashedTexturePack* p, const HdTextureDrawQuery* q, int st, char* error, size_t capacity) {
     if (!p || !q) return HD_TEXTURE_LOOKUP_ERROR;
     Rect rect{}; if (!query_rect(q,rect)) return HD_TEXTURE_LOOKUP_NONE;
     try {
@@ -1295,7 +1305,7 @@ int duck_texture_pack_dump_draw(DuckTexturePack* p, const HdTextureDrawQuery* q,
             std::shared_ptr<Source> source;
             if (existing != p->pages.end()) source = existing->source;
             else {
-                source = capture_source(*p,page,q->vram,DUCK_TEXTURE_PAGE);
+                source = capture_source(*p,page,q->vram,HASHED_TEXTURE_PAGE);
                 if (source) p->pages.push_back({source,q->depth,q->clut_x,q->clut_y});
             }
             if (source) changed = record_usage(*p,*source,rect,*q,st != 0);
@@ -1307,14 +1317,14 @@ int duck_texture_pack_dump_draw(DuckTexturePack* p, const HdTextureDrawQuery* q,
          * observations so later draws enlarge the same palette crop. */
         if ((++p->dump_draw_tick & 255u) == 0 &&
             std::chrono::steady_clock::now() >= p->next_dump_checkpoint) {
-            if (duck_texture_pack_checkpoint_dumps(p,error,capacity) < 0) return HD_TEXTURE_LOOKUP_ERROR;
+            if (hashed_texture_pack_checkpoint_dumps(p,error,capacity) < 0) return HD_TEXTURE_LOOKUP_ERROR;
             p->next_dump_checkpoint = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }
         return changed ? HD_TEXTURE_LOOKUP_FOUND : HD_TEXTURE_LOOKUP_NONE;
     } catch (const std::exception& e) { error_text(error,capacity,e.what()); return HD_TEXTURE_LOOKUP_ERROR; }
       catch (...) { error_text(error,capacity,"texture dump allocation failed"); return HD_TEXTURE_LOOKUP_ERROR; }
 }
-int duck_texture_pack_checkpoint_dumps(DuckTexturePack* p, char* error, size_t capacity) {
+int hashed_texture_pack_checkpoint_dumps(HashedTexturePack* p, char* error, size_t capacity) {
     if (!p) return HD_TEXTURE_LOOKUP_ERROR;
     try {
         bool success = true;
@@ -1325,7 +1335,7 @@ int duck_texture_pack_checkpoint_dumps(DuckTexturePack* p, char* error, size_t c
     } catch (const std::exception& e) { error_text(error,capacity,e.what()); return HD_TEXTURE_LOOKUP_ERROR; }
       catch (...) { error_text(error,capacity,"texture dump checkpoint allocation failed"); return HD_TEXTURE_LOOKUP_ERROR; }
 }
-int duck_texture_pack_flush_dumps(DuckTexturePack* p, char* error, size_t capacity) {
+int hashed_texture_pack_flush_dumps(HashedTexturePack* p, char* error, size_t capacity) {
     if (!p) return HD_TEXTURE_LOOKUP_ERROR;
     try {
         bool success = true;
@@ -1339,9 +1349,9 @@ int duck_texture_pack_flush_dumps(DuckTexturePack* p, char* error, size_t capaci
     } catch (const std::exception& e) { error_text(error,capacity,e.what()); return HD_TEXTURE_LOOKUP_ERROR; }
       catch (...) { error_text(error,capacity,"texture dump finalization allocation failed"); return HD_TEXTURE_LOOKUP_ERROR; }
 }
-void duck_texture_pack_reset_dump(DuckTexturePack* p) {
+void hashed_texture_pack_reset_dump(HashedTexturePack* p) {
     if (!p) return;
-    duck_texture_pack_flush_dumps(p,nullptr,0);
+    hashed_texture_pack_flush_dumps(p,nullptr,0);
     p->dump_history = std::make_shared<DumpHistory>();
     p->dump_limit_reported = false;
     p->lifecycle_error.clear();

@@ -712,8 +712,10 @@ static int ws_view_manual;
  * manual shift, the address anchor and BG2D packet/layer views while enabled. */
 static int ws_view_reveal;
 static int32_t ws_view_reveal_left, ws_view_reveal_right;
-/* Shift handed to gr_wide_set_view for the GP0 packet being executed. */
-static int ws_view_packet_shift;
+/* Camera shift and clip for the GP0 packet being executed. */
+static WsViewAnchor ws_packet_view;
+static int ws_edge_stretch;
+void gpu_ws_set_edge_stretch(int enabled) { ws_edge_stretch = enabled != 0; }
 static int ws_view_bounds_override, ws_view_bounds_min, ws_view_bounds_max;
 static WsViewAnchor ws_view;
 static uint32_t ws_view_frame = UINT32_MAX;
@@ -3547,7 +3549,7 @@ static void ws_expand_fullscreen_rect(int32_t *x, int32_t y, int *w, int h) {
     int X = (int)ws_disp_x(), W = (int)ws_disp_w(), H = (int)ws_disp_h();
     if (*x <= X && *x + *w >= X + W && y <= 0 && y + h >= H) {
         int off = ws_nw_offset();
-        int shift = ws_view_enabled() ? ws_view_packet_shift : 0;
+        int shift = ws_view_enabled() ? ws_packet_view.shift : 0;
         *x -= off + shift;
         *w += 2 * off;
     }
@@ -4167,9 +4169,9 @@ static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
 }
 
 /* Polyline state */
-static uint16_t polyline_color;       /* mono polyline: current color */
+static uint32_t polyline_color;       /* polyline: current colour, 0x00BBGGRR */
 static int32_t  polyline_prev_x, polyline_prev_y;  /* previous vertex */
-static uint16_t polyline_prev_c;      /* shaded polyline: previous color */
+static uint32_t polyline_prev_c;      /* shaded polyline: previous colour */
 static int      polyline_semi_trans;  /* semi-transparency flag from command word */
 static int      polyline_has_prev;    /* have we seen at least one vertex? */
 
@@ -4706,6 +4708,7 @@ static void gpu_reset_state(int clear_vram) {
     (void)psx_video_timing_set_pal(0);
     display_depth = 0;
     vertical_interlace = 0;
+    (void)psx_video_timing_set_interlaced(0);
 
     display_disabled = 1;  /* display is OFF after reset */
     irq1_flag = 0;
@@ -4738,7 +4741,7 @@ void gpu_init(void) {
     gpu_ws_set_shutter_open(WS_SHUTTER_OPEN_FULL);
     gpu_ws_set_fixed_frame(0);
     gpu_ws_set_view_reveal(0, 0, 0);
-    ws_view_packet_shift = 0;
+    memset(&ws_packet_view, 0, sizeof(ws_packet_view));
     gpu_reset_state(1);
     video_mode = s_power_on_video_mode;
     (void)psx_video_timing_set_pal((int)video_mode);
@@ -5349,10 +5352,11 @@ void gpu_get_display_info(GpuDisplayInfo* out) {
 
     uint32_t w = gpu_h_display_width();
 
-    /* DuckStation GetFullDisplayResolution: clamp Y1/Y2 to the broadcast
-     * active region before taking the difference. Unclamped Y2 past the
-     * active end (common overscan programming) includes a flickering junk
-     * line at the bottom of present that DuckStation crops away. */
+    /* Clamp Y1/Y2 to the broadcast active region before taking the
+     * difference. Unclamped Y2 past the active end (common overscan
+     * programming) includes a flickering junk line at the bottom of present.
+     * Follows a reference emulator's handling; scheduled for replacement,
+     * see docs/PROVENANCE.md. */
     PsxDisplayVerticalLayout vertical = psx_display_vertical_layout(
         video_mode != 0, v_display_y1, v_display_y2);
     uint32_t h = psx_display_source_height(vertical, 240u);
@@ -5367,8 +5371,11 @@ void gpu_get_display_info(GpuDisplayInfo* out) {
             screen_source_skip_y, 1);
     }
 
-    /* 24-bit scanout uses the same CRTC pixel width as 15-bit (DuckStation /
-     * Beetle: coordinates stay 16-bit-based; W RGB occupies W*3/2 halfwords).
+    /* 24-bit scanout uses the same CRTC pixel width as 15-bit: the width rule in
+     * PSX-SPX graphicsprocessingunitgpu, "GP1(06h) - Horizontal Display range
+     * (on Screen)", has no colour depth term, and "Framebuffer" lists the same
+     * resolutions for both depths, with two 24-bit pixels in 6 bytes (so W RGB
+     * pixels occupy W*3/2 halfwords). Beetle: coordinates stay 16-bit-based.
      * MotK FMV: GP1(06h) yields 512; the logo is centered in that RGB line.
      * A blanket (W*2)/3 (512→341) left-shifts the frame and clips the right
      * of the video — do not reintroduce it. Right-edge junk is a separate
@@ -5874,7 +5881,8 @@ static void raster_triangle(int32_t x0, int32_t y0,
     if ((y2 - y0) > 511) return;
 
     /* 64-bit fixed-point DDA (32.32) matching PS1 hardware behavior.
-     * Reference: DuckStation gpu_sw_rasterizer.inl makefp_xy / makestep_xy */
+     * Follows a reference emulator's edge stepping; scheduled for replacement,
+     * see docs/PROVENANCE.md. */
     #define FP_ONE  (1LL << 32)
     #define MAKE_FP(v) (((int64_t)(v) << 32) + (FP_ONE - (1 << 11)))
     #define MAKE_STEP(dx, dy) \
@@ -6099,10 +6107,10 @@ static void gp0_exec_mono_quad(void) {
 static void gp0_exec_shaded_tri(void) {
     int semi_trans = (gp0_cmd_buf[0] >> 25) & 1;
     int32_t vx[3], vy[3];
-    uint16_t c[3];
+    uint32_t c[3];   /* 24-bit: the GPU interpolates 8-bit channels */
     /* Layout: C0, V0, C1, V1, C2, V2 */
     for (int i = 0; i < 3; i++) {
-        c[i] = rgb888_to_rgb555(gp0_cmd_buf[i * 2] & 0xFFFFFFu);
+        c[i] = gp0_cmd_buf[i * 2] & 0xFFFFFFu;
         parse_vertex(gp0_cmd_buf[1 + i * 2], &vx[i], &vy[i]);
     }
     if (gpu_triangle_rejected(vx, vy, 0, 1, 2)) return;
@@ -6132,10 +6140,10 @@ int  gpu_get_shaded_quad_capture(const GpuSqCapEntry** out) {
 static void gp0_exec_shaded_quad(void) {
     int semi_trans = (gp0_cmd_buf[0] >> 25) & 1;
     int32_t vx[4], vy[4];
-    uint16_t c[4];
+    uint32_t c[4];   /* 24-bit: the GPU interpolates 8-bit channels */
     /* Layout: C0, V0, C1, V1, C2, V2, C3, V3 */
     for (int i = 0; i < 4; i++) {
-        c[i] = rgb888_to_rgb555(gp0_cmd_buf[i * 2] & 0xFFFFFFu);
+        c[i] = gp0_cmd_buf[i * 2] & 0xFFFFFFu;
         parse_vertex(gp0_cmd_buf[1 + i * 2], &vx[i], &vy[i]);
     }
     int rej_a = gpu_triangle_rejected(vx, vy, 0, 1, 2);
@@ -6582,7 +6590,7 @@ static void gp0_exec_shaded_textured_quad(void) {
         gp0_cmd_source_addr & 0x1FFFFFFFu, gp0_cmd_buf,
         (uint32_t)gp0_words_needed, (uint32_t)s_frame_count);
     if (period <= 0 || vx[1] - vx[0] != period) return;
-    if (ws_view_enabled()) margin += abs(ws_view_packet_shift);
+    if (ws_view_enabled()) margin += abs(ws_packet_view.shift);
     for (int side = -1; side <= 1; side += 2) {
         int edge = side < 0 ? left : right - 1;
         if (vx[0] > edge || vx[1] <= edge) continue;
@@ -6634,8 +6642,8 @@ static void gp0_exec_mono_line(void) {
 /* Execute shaded line (GP0 0x50-0x57) */
 static void gp0_exec_shaded_line(void) {
     int semi_trans = (gp0_cmd_buf[0] >> 25) & 1;
-    uint16_t c0 = rgb888_to_rgb555(gp0_cmd_buf[0] & 0xFFFFFFu);
-    uint16_t c1 = rgb888_to_rgb555(gp0_cmd_buf[2] & 0xFFFFFFu);
+    uint32_t c0 = gp0_cmd_buf[0] & 0xFFFFFFu;   /* 24-bit, as triangles */
+    uint32_t c1 = gp0_cmd_buf[2] & 0xFFFFFFu;
     int32_t x0, y0, x1, y1;
     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
     parse_vertex(gp0_cmd_buf[3], &x1, &y1);
@@ -6682,11 +6690,11 @@ static void gp0_exec_mono_rect(void) {
         h == (int)(draw_area_bottom - draw_area_top + 1)) {
         int extra = ws_nw_offset();
         if (x0 == 0) {
-            int side = extra + ws_view_packet_shift;
+            int side = extra + ws_packet_view.shift;
             x0 -= side;
             w += side;
         } else {
-            w += extra - ws_view_packet_shift;
+            w += extra - ws_packet_view.shift;
         }
     } else {
         ws_expand_fullscreen_rect(&x0, y0, &w, h);
@@ -6714,6 +6722,30 @@ static void gp0_exec_mono_rect(void) {
     gr_draw_flat_rect(x0, y0, w, h, color);
 }
 
+/* Fill only the unused sides of a bounded map. Sample the outer texel
+ * of each background sprite in its own draw order, before actors and HUD
+ * are composited. Both extra spans lie outside the canonical draw area.
+ * Restore the clip before any further draws in this packet. */
+static void ws_extend_sprite_edges(int x, int y, int w, int h, int u, int v,
+                                   uint16_t cx, uint16_t cy) {
+    const WsViewAnchor a = ws_packet_view;
+    if (!ws_view_reveal || !(a.pad_left || a.pad_right) || !ws_view_enabled() ||
+        draw_area_right - draw_area_left + 1u != ws_disp_w()) return;
+    const int l = (int)draw_area_left - a.left;
+    const int r = (int)draw_area_right + a.right;
+    const int left = a.pad_left && x <= l && l < x + w;
+    const int right = a.pad_right && x <= r && r < x + w;
+    if (!left && !right) return;
+    gr_wide_set_view(1, a.shift, 0, 0);
+    if (left)
+        gr_draw_textured_rect_scaled(l - a.pad_left, y, a.pad_left, h,
+            u + l - x, v, u + l - x + 1, v + h, cx, cy, current_texpage());
+    if (right)
+        gr_draw_textured_rect_scaled(r + 1, y, a.pad_right, h,
+            u + r - x, v, u + r - x + 1, v + h, cx, cy, current_texpage());
+    gr_wide_set_view(1, a.shift, a.pad_left, a.pad_right);
+}
+
 static void ws_repeat_textured_rect_reveal(int x, int y, int w, int h,
                                           int u, int v, uint16_t clut_x,
                                           uint16_t clut_y) {
@@ -6728,7 +6760,7 @@ static void ws_repeat_textured_rect_reveal(int x, int y, int w, int h,
     int32_t period = ws_repeat_rect_tag_lookup(ws_repeat_rect_tags, address,
         gp0_cmd_buf, (uint32_t)gp0_words_needed, (uint32_t)s_frame_count);
     if (!period) return;
-    if (ws_view_enabled()) margin += abs(ws_view_packet_shift);
+    if (ws_view_enabled()) margin += abs(ws_packet_view.shift);
     WsRepeatSpan spans[128];
     int count = ws_repeat_rect_spans(x, u, w, period, (int)draw_area_left,
                                     width, margin, spans, 128);
@@ -6870,6 +6902,8 @@ static void gp0_exec_textured_rect(void) {
                                      clut_x, clut_y, current_texpage());
     else
         gr_draw_textured_rect(x0, y0, w, h, u0, v0, clut_x, clut_y, current_texpage());
+    if (ws_edge_stretch && dw == w && ws_h == h && w == h && (w == 16 || w == 32))
+        ws_extend_sprite_edges(x0, y0, w, h, u0, v0, clut_x, clut_y);
     ws_repeat_textured_rect_reveal(x0, y0, w, h, u0, v0, clut_x, clut_y);
     ws_feedback_rect_reveal(x0, y0, w, h, u0, v0, color24, semi_trans, raw_texture);
 }
@@ -6993,6 +7027,8 @@ static void gp0_exec_textured_16x16(void) {
                                      clut_x, clut_y, current_texpage());
     else
         gr_draw_textured_rect(x0, y0, 16, 16, u0, v0, clut_x, clut_y, current_texpage());
+    if (ws_edge_stretch && !host_tile && dw == 16 && ws_h == 16)
+        ws_extend_sprite_edges(x0, y0, 16, 16, u0, v0, clut_x, clut_y);
     if (bank) (void)gl_renderer_select_texture_bank(0);
 }
 
@@ -8360,7 +8396,12 @@ static void gp0_execute_command(void) {
             (!(g_bg2d_host_size && ws_tagged_world_primitive()) &&
              ws_nw_explicit_hud_delta(&hud_delta)))
             v.shift = v.pad_left = v.pad_right = 0;
-        ws_view_packet_shift = v.shift;
+        ws_packet_view = v;
+        /* Let full-screen fades cover the extended columns too. */
+        if (ws_edge_stretch && ws_view_reveal && (opcode & 0xfc) == 0x60 &&
+            (opcode & 2) && (gp0_cmd_buf[2] & 0xffffu) * 2 >= ws_disp_w() &&
+            (gp0_cmd_buf[2] >> 16) >= draw_area_bottom - draw_area_top + 1)
+            v.pad_left = v.pad_right = 0;
         gr_wide_set_view(ws_view_enabled(), v.shift, v.pad_left, v.pad_right);
     }
 
@@ -8696,7 +8737,8 @@ static void gpu_write_gp0_body(uint32_t val) {
         x += draw_offset_x; y += draw_offset_y;
         if (polyline_has_prev &&
             !psx_gpu_line_oversize(polyline_prev_x, polyline_prev_y, x, y)) {
-            gr_draw_line(polyline_prev_x, polyline_prev_y, x, y, polyline_color);
+            gr_draw_line(polyline_prev_x, polyline_prev_y, x, y,
+                         rgb888_to_rgb555(polyline_color));
         }
         polyline_prev_x = x; polyline_prev_y = y;
         if (polyline_has_prev < 2) polyline_has_prev++;
@@ -8730,7 +8772,7 @@ static void gpu_write_gp0_body(uint32_t val) {
                 gp0_state = GP0_IDLE;
                 return;
             }
-            polyline_color = rgb888_to_rgb555(val & 0xFFFFFFu);
+            polyline_color = val & 0xFFFFFFu;
             polyline_has_prev = 2;
             return;
         }
@@ -8740,8 +8782,8 @@ static void gpu_write_gp0_body(uint32_t val) {
             parse_vertex(val, &x, &y);
             x += draw_offset_x; y += draw_offset_y;
             if (!psx_gpu_line_oversize(polyline_prev_x, polyline_prev_y, x, y))
-                gr_draw_shaded_line(polyline_prev_x, polyline_prev_y,
-                                    polyline_prev_c, x, y, polyline_color);
+                gr_draw_shaded_line(polyline_prev_x, polyline_prev_y, polyline_prev_c,
+                                    x, y, polyline_color);
             polyline_prev_x = x; polyline_prev_y = y;
             polyline_prev_c = polyline_color;
             polyline_has_prev = 3;
@@ -8778,7 +8820,7 @@ static void gpu_write_gp0_body(uint32_t val) {
          * Terminator: (word & 0xF000F000) == 0x50005000 (0x55555555). */
         int shaded = (opcode & 0x10) != 0;  /* 0x58+ = shaded, 0x48+ = mono */
         polyline_semi_trans = (val >> 25) & 1;
-        polyline_color = rgb888_to_rgb555(val & 0xFFFFFFu);
+        polyline_color = val & 0xFFFFFFu;
         polyline_prev_c = polyline_color;
         polyline_has_prev = 0;
         gr_set_semi_transparency(polyline_semi_trans, (int)semi_transparency);
@@ -8964,6 +9006,7 @@ static void gp1_display_mode(uint32_t val) {
     }
     display_depth = new_depth;
     vertical_interlace = (val >> 5) & 1;
+    (void)psx_video_timing_set_interlaced((int)vertical_interlace);
     /* GPUSTAT.13 holds the legacy constant 0 in progressive (see the vblank
      * field flip); clear it on the switch so a title that toggles interlace
      * on and back off doesn't leave the field bit latched at 1. */
@@ -9125,7 +9168,7 @@ static int gpu_snap_emit(PstW *w) {
     for (int i = 0; i < 16; i++) WU(gp0_cmd_buf[i]);
     WI(gp0_words_collected); WI(gp0_words_needed);
     WU(gp0_next_source_addr); WU(gp0_cmd_source_addr);
-    WH(polyline_color); WI(polyline_prev_x); WI(polyline_prev_y); WH(polyline_prev_c);
+    WU(polyline_color); WI(polyline_prev_x); WI(polyline_prev_y); WU(polyline_prev_c);
     WI(polyline_semi_trans); WI(polyline_has_prev);
     WH(vram_write_x); WH(vram_write_y); WH(vram_write_w); WH(vram_write_h);
     WH(vram_write_col); WH(vram_write_row); WU(vram_write_remaining);
@@ -9169,7 +9212,7 @@ static int gpu_snap_parse(PstR *r) {
     for (int k = 0; k < 16; k++) RU(gp0_cmd_buf[k]);
     RI(gp0_words_collected); RI(gp0_words_needed);
     RU(gp0_next_source_addr); RU(gp0_cmd_source_addr);
-    RH(polyline_color); RI(polyline_prev_x); RI(polyline_prev_y); RH(polyline_prev_c);
+    RU(polyline_color); RI(polyline_prev_x); RI(polyline_prev_y); RU(polyline_prev_c);
     RI(polyline_semi_trans); RI(polyline_has_prev);
     RH(vram_write_x); RH(vram_write_y); RH(vram_write_w); RH(vram_write_h);
     RH(vram_write_col); RH(vram_write_row); RU(vram_write_remaining);
@@ -9255,6 +9298,7 @@ int gpu_snapshot_read(const uint8_t *p, uint32_t len) {
     pst_r_init(&r, p, len);
     if (!gpu_snap_parse(&r)) return 0;
     (void)psx_video_timing_set_pal((int)video_mode);
+    (void)psx_video_timing_set_interlaced((int)vertical_interlace);
     ws_reset_scene_history();
     ws_scene_hold_reset(&s_ws_scene_hold);
     ws_world_scale_reset(&ws_world_scale, (uint32_t)s_frame_count);

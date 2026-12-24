@@ -22,6 +22,8 @@
 #include "projection_scale.hpp"
 #include "projection_scale_config.hpp"
 #include "player_settings.h"
+#include "player_setting_labels.h"
+#include "menu_look_choices.h"   /* the in-game menu's look rows */
 #include "psx_renderer_choices.h"
 #include "mod_controller_source.h"
 #include "window_size.h"     /* default game-window size */
@@ -34,6 +36,7 @@
 #include "device_trace.h"    /* general two-process device-event cycle ring */
 #include "psx_interpreter.h"
 #include "cdrom.h"
+#include "mod_resident.h"
 #include "turbo_loads_gate.h"
 #include "fntrace.h"
 #include "text_xlate.h"
@@ -110,6 +113,7 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "../third_party/stb_image.h"
 #include "gpu_vk_renderer.h"
 #include "frame_pacing.h"
+#include <retro_presentation/aspect.hpp>
 #include "present_sync.h"
 #include "latency_ring.h"
 #include "sio.h"
@@ -234,6 +238,7 @@ static constexpr bool kLauncherNativeMouseCap = false;
 #endif
 #endif
 #include "psx_sdl.h"
+#include "host_controller_hints.h"
 #include "controller_binding_snapshot.h"
 #include "window_fullscreen.h"
 #if defined(PSX_SDL3)
@@ -685,6 +690,7 @@ static Uint64   s_fps_last_time = 0;
 static uint64_t s_fps_last_frame = 0;
 static std::string s_fps_base_title;
 static int      s_fps_telemetry_enabled = -1; /* -1 = unread env */
+static int      s_fps_mod = 0;                /* the FPS counter mod is on */
 static FramePacer s_frame_pacer = { 0 };
 static int      s_turbo_present_skip = 0;
 static int      s_fmv_skip_present_skip = 0;
@@ -737,8 +743,7 @@ static int fps_telemetry_enabled(void) {
     return s_fps_telemetry_enabled;
 }
 
-static void fps_telemetry_toggle(void) {
-    const int enabled = fps_telemetry_enabled() ? 0 : 1;
+static void fps_readout_set(int enabled) {
     s_fps_telemetry_enabled = enabled;
     s_fps_last_time = 0;
     s_fps_last_frame = 0;
@@ -747,6 +752,20 @@ static void fps_telemetry_toggle(void) {
     if (!enabled)
         host_osd_set_status(NULL);
     s_fps_base_title.clear();
+}
+
+/* The FPS counter mod: shown from the start of a session, and the hotkey still
+ * hides it. 0 is every session's reset and touches only what the mod switched on. */
+extern "C" void psx_mod_set_fps_counter(int enabled) {
+    if (s_fps_mod == enabled) return;
+    s_fps_mod = enabled;
+    fps_readout_set(enabled);
+    if (!enabled) s_fps_telemetry_enabled = -1;   /* back to the environment's say */
+}
+
+static void fps_telemetry_toggle(void) {
+    const int enabled = fps_telemetry_enabled() ? 0 : 1;
+    fps_readout_set(enabled);
     host_osd_push(enabled ? "FPS readout on" : "FPS readout off", 1500);
 }
 
@@ -1692,8 +1711,13 @@ static_assert((int)PSX_MOD_CONTROLLER_DIGITAL ==
               (int)PSXRecompV4::PAD_MODE_DIGITAL);
 static double        g_host_refresh_hz = 0.0;
 static double        g_host_refresh_max_hz = 0.0;   /* panel maximum (VRR) */
+/* The host shows frames at the guest VBlank rate (psx_video_timing.h). */
+#if PSX_BOARD_EXTERNAL
 static constexpr double PSX_FRAME_PERIOD_MS = 1000.0 / 59.94;
-/* PAL host cadence: the guest VBlank rate (psx_video_timing.h), ~49.75 Hz. */
+#else
+static constexpr double PSX_FRAME_PERIOD_MS =
+    1000.0 * PSX_VBLANK_CYCLES_NTSC / (double)PSX_BOARD_CPU_HZ;
+#endif
 static constexpr double PSX_PAL_FRAME_HZ = (double)PSX_BOARD_CPU_HZ / PSX_VBLANK_CYCLES_PAL;
 static double        g_guest_frame_period_ms = PSX_FRAME_PERIOD_MS;
 static double        g_frame_period_ms = PSX_FRAME_PERIOD_MS;
@@ -1706,6 +1730,7 @@ static int           g_mod_load_wall_multiplier = -1;
 static int           g_mod_load_release_frames = -1;
 static int           g_mod_disc_speed_divisor = -1;
 static int           g_mod_disc_instant_rate = -1;
+static bool          g_mod_loading_service = false;
 
 static int present_vsync_owns_cadence(void);
 static int present_effective_swap_interval(void);
@@ -1746,10 +1771,17 @@ extern "C" void psx_mod_set_wide_transition_provider(PSXModWideTransitionProvide
     g_wide_transition = provider;
 }
 
-static unsigned      g_vertical_trim_43 = 0;
-extern "C" int psx_mod_set_43_vertical_trim(unsigned lines_per_edge) {
+static unsigned g_vertical_trim = 0;
+static bool g_trim_in_widescreen = false;
+extern "C" int psx_mod_set_vertical_trim(unsigned lines_per_edge) {
     if (lines_per_edge > 24) return 0;
-    g_vertical_trim_43 = lines_per_edge;
+    g_vertical_trim = lines_per_edge;
+    g_trim_in_widescreen = true;
+    return 1;
+}
+extern "C" int psx_mod_set_43_vertical_trim(unsigned lines_per_edge) {
+    if (!psx_mod_set_vertical_trim(lines_per_edge)) return 0;
+    g_trim_in_widescreen = false;
     return 1;
 }
 /* [video] fov_scale — VR perspective multiplier on the GTE projection distance
@@ -1757,10 +1789,50 @@ extern "C" int psx_mod_set_43_vertical_trim(unsigned lines_per_edge) {
 static double        g_fov_scale = 1.0;
 /* Resize-driven widescreen. The user's fixed aspect is still used to shape the
  * initial window; after the game window exists these values follow its live
- * aspect, clamped to 4:3..the widest mode offered by the title. */
+ * aspect, clamped between the base picture and the widest mode offered by the title. */
 static bool          g_ws_adaptive_view = false;
 static int           g_ws_adaptive_max_num = 16;
 static int           g_ws_adaptive_max_den = 9;
+
+// The legacy aspect is a mod selection. Fixed 4:3 means expansion off.
+// Keep display pixels, the original frame and the GPU's 4:3 reference distinct.
+using retro::presentation::Aspect;
+static constexpr Aspect kOriginalAspect{4, 3};
+static Aspect g_preferred_base = kOriginalAspect;
+static Aspect g_picture = kOriginalAspect;
+static Aspect g_output = kOriginalAspect;
+static Aspect g_projection = kOriginalAspect;
+
+static int valid_base_aspect(const char* text) {
+    Aspect a{};
+    return retro::presentation::parse_aspect(text, a) &&
+           2 * a.num >= a.den && a.num <= 4 * a.den;
+}
+
+static void select_base_aspect(const char* text) {
+#ifndef PSX_SPEEDRUN
+    if (valid_base_aspect(text))
+        retro::presentation::parse_aspect(text, g_preferred_base);
+#else
+    (void)text;
+#endif
+}
+
+static std::string base_aspect_text() {
+    return std::to_string(g_preferred_base.num) + ":" + std::to_string(g_preferred_base.den);
+}
+
+static void apply_display_aspect() {
+    const Aspect target{g_video_aspect_num, g_video_aspect_den};
+    const bool enabled = g_ws_adaptive_view || wider(target, kOriginalAspect);
+    g_output = enabled && wider(target, g_picture) ? target : g_picture;
+    g_projection = expanded_aspect(g_output, g_picture, kOriginalAspect);
+    gl_renderer_set_base_aspect(g_picture.num, g_picture.den);
+    vk_renderer_set_base_aspect(g_picture.num, g_picture.den);
+    gl_renderer_set_display_aspect(g_output.num, g_output.den);
+    vk_renderer_set_display_aspect(g_output.num, g_output.den);
+}
+
 static bool ensure_sdl_pixel_buf_capacity(size_t pixels) {
     if (pixels <= sdl_pixel_buf_capacity) return true;
     void* next = std::realloc(sdl_pixel_buf, pixels * sizeof(uint32_t));
@@ -1851,8 +1923,7 @@ extern "C" int psx_mod_set_fixed_display_aspect(
     g_ws_adaptive_view = false;
     // A title can select a fixed view after adaptive Fit has already updated
     // the live drawable. Both renderers must finish using the new aspect.
-    gl_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
-    vk_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
+    apply_display_aspect();
     std::fprintf(stdout, "psxrecomp: mod selected fixed display aspect %u:%u\n",
                  (unsigned)numerator, (unsigned)denominator);
     return 1;
@@ -1879,7 +1950,7 @@ extern "C" int psx_mod_set_adaptive_display_aspect(
             g_video_aspect_num, g_video_aspect_den);
     } else std::fprintf(stdout,
         "psxrecomp: mod selected adaptive display aspect "
-        "(initial %d:%d, range 4:3 through %u:%u)\n",
+        "(initial %d:%d, up to %u:%u)\n",
         g_video_aspect_num, g_video_aspect_den,
         (unsigned)max_numerator, (unsigned)max_denominator);
     return 1;
@@ -2103,6 +2174,18 @@ extern "C" int psx_mod_set_load_acceleration(
     return 1;
 }
 
+extern "C" void psx_mod_declare_loading_service(void) { g_mod_loading_service = true; }
+
+extern "C" int g_turbo_loads_enabled;
+/* Does a mod shorten this session's loads? The BIOS boot is not one of them.
+ * Netplay runs without Fast Loading, and its peers share the plan that decides
+ * the rest. */
+static int loading_mod_active(void) {
+    return fntrace_is_game_started() &&
+           (g_mod_loading_service || psx_resident_any_active() ||
+            (g_turbo_loads_enabled && !psx_netplay_active()));
+}
+
 extern "C" int psx_mod_set_disc_speed(
     uint32_t divisor, uint32_t instant_max_per_frame) {
     /* Any positive divisor is arithmetically safe: cdrom.c divides the sector
@@ -2275,7 +2358,7 @@ static void refresh_widescreen_projection() {
         gte_set_fov_scale(1, 1);
     if (!g_ws_engaged) return;
 
-    const bool wide = g_video_aspect_num * 3 != g_video_aspect_den * 4;
+    const bool wide = wider(g_output, g_picture);
     const bool local_native_wide =
         g_netplay_local_viewport == 1 && !g_netplay_local_viewport_projection &&
         psx_netplay_active() && gpu_last_frame_vertical_split_screen();
@@ -2289,11 +2372,11 @@ static void refresh_widescreen_projection() {
      * widescreen is a netplay peer's own-view presentation. */
     const int mode = wide ? (native_wide ? 2 : (gpu_ws_local_view_only() ? 0 : 1))
                           : 0;
-    int proj_num = g_video_aspect_num;
-    int proj_den = g_video_aspect_den;
+    int proj_num = g_projection.num;
+    int proj_den = g_projection.den;
     if (mode == 1) {
         netplay_local_viewport_projection_aspect(
-            g_video_aspect_num, g_video_aspect_den, &proj_num, &proj_den);
+            g_projection.num, g_projection.den, &proj_num, &proj_den);
     }
 
     if (mode == g_ws_projection_mode &&
@@ -2325,12 +2408,12 @@ static void update_adaptive_widescreen() {
     if(gl_renderer_local_pair_presentation_active())width/=2;
 
     int num = width, den = height;
-    /* A nominal 4:3 client can be one physical pixel wider after fractional-DPI
+    /* A base-aspect client can be one physical pixel wider after fractional-DPI
      * conversion (for example 960x720 -> 2161x1620 at 225%).  Keep that
      * rounding pixel in the identity fallback instead of engaging an almost-
      * identity widescreen squash and its cull guard. */
-    if ((int64_t)(width - 1) * 3 <= (int64_t)height * 4) {
-        num = 4; den = 3;
+    if ((int64_t)(width - 1) * g_picture.den <= (int64_t)height * g_picture.num) {
+        num = g_picture.num; den = g_picture.den;
     } else if (g_ws_adaptive_max_num > 0 && g_ws_adaptive_max_den > 0 &&
                (int64_t)width * g_ws_adaptive_max_den >=
                (int64_t)height * g_ws_adaptive_max_num) {
@@ -2348,16 +2431,21 @@ static void update_adaptive_widescreen() {
      * the margins, so narrow the aspect to the widest the surface holds; the
      * window pillarboxes the rest. A no-op unless the surface would be
      * refused. */
-    if (g_ws_native_wide && (int64_t)num * 3 > (int64_t)den * 4)
-        gl_renderer_fit_wide_aspect(gpu_ws_display_width(), &num, &den);
+    if (g_ws_native_wide && wider(Aspect{num, den}, g_picture)) {
+        auto projection = expanded_aspect(Aspect{num, den}, g_picture, kOriginalAspect);
+        if (gl_renderer_fit_wide_aspect(gpu_ws_display_width(), &projection.num, &projection.den)) {
+            const auto limited = expanded_aspect(projection, kOriginalAspect, g_picture);
+            num = limited.num;
+            den = limited.den;
+        }
+    }
     if (num == g_video_aspect_num && den == g_video_aspect_den) return;
 
     g_video_aspect_num = num;
     g_video_aspect_den = den;
-    gl_renderer_set_display_aspect(num, den);
-    vk_renderer_set_display_aspect(num, den);
+    apply_display_aspect();
     if (sdl_renderer) {
-        g_logical_w = (int)((int64_t)480 * num * g_video_scale / den);
+        g_logical_w = (int)((int64_t)480 * g_output.num * g_video_scale / g_output.den);
         SDL_RenderSetLogicalSize(sdl_renderer, g_logical_w, 480 * g_video_scale);
     }
 
@@ -2415,7 +2503,7 @@ extern "C" int psx_debug_display_aspect(int num, int den, int adaptive) {
     if (adaptive) return psx_mod_set_adaptive_display_aspect(num, den);
     if (!psx_mod_set_fixed_display_aspect(num, den)) return 0;
     if (sdl_renderer) {
-        g_logical_w = 480 * num * g_video_scale / den;
+        g_logical_w = 480 * g_output.num * g_video_scale / g_output.den;
         SDL_RenderSetLogicalSize(sdl_renderer, g_logical_w, 480 * g_video_scale);
     }
     g_ws_projection_mode = -1;
@@ -2508,9 +2596,9 @@ extern "C" void psx_video_config_telemetry(PsxVideoConfigTelemetry *out) {
     out->renderer = g_gl_active ? PSX_VIDEO_OPENGL : g_vk_active ? PSX_VIDEO_VULKAN
                     : g_headless ? PSX_VIDEO_NONE : PSX_VIDEO_SOFTWARE;
     out->resolution_preset = effective_internal_resolution();
-    out->aspect_num = g_video_aspect_num;
-    out->aspect_den = g_video_aspect_den;
-    out->widescreen = g_ws_engaged && g_video_aspect_num * 3 != g_video_aspect_den * 4;
+    out->aspect_num = g_output.num;
+    out->aspect_den = g_output.den;
+    out->widescreen = g_ws_engaged && wider(g_output, g_picture);
 }
 
 #ifndef PSX_SDL_NO_RENDER
@@ -2728,7 +2816,7 @@ static int ensure_sw_sdl_present(void) {
         /* Netplay CPU-auth: size logical/texture at 1× (sim has no hi-res
          * mirror). Offline SSAA preference stays in g_video_scale. */
         const int tex_scale = netplay_cpu_auth_gpu() ? 1 : g_video_scale;
-        g_logical_w = 480 * g_video_aspect_num * tex_scale / g_video_aspect_den;
+        g_logical_w = 480 * g_output.num * tex_scale / g_output.den;
         if (g_logical_w < 1) g_logical_w = 640;
         SDL_RenderSetLogicalSize(sdl_renderer, g_logical_w, 480 * tex_scale);
     }
@@ -3165,6 +3253,19 @@ static std::filesystem::path anchor_card_path(const char* argv0,
                                               const std::filesystem::path& p) {
     if (p.empty() || PSXRecompV4::host_path_is_absolute(p)) return p;
     return anchor_on_exe_dir(argv0, p).lexically_normal();
+}
+
+/* --memcard-dir moves the cards for one run only. What Play saves keeps the
+ * stored card places, or the next ordinary start would open the override. */
+static void keep_stored_card_paths(const char* argv0,
+                                   PSXRecompV4::UserSettings& save,
+                                   const PSXRecompV4::UserSettings& stored) {
+    save.memcard_dir = anchor_card_path(argv0, stored.memcard_dir);
+    save.has_memcard_dir = stored.has_memcard_dir;
+    save.memcard1_path = anchor_card_path(argv0, stored.memcard1_path);
+    save.has_memcard1_path = stored.has_memcard1_path;
+    save.memcard2_path = anchor_card_path(argv0, stored.memcard2_path);
+    save.has_memcard2_path = stored.has_memcard2_path;
 }
 
 static std::filesystem::path read_cached_path(const char* argv0, const char* filename) {
@@ -4135,7 +4236,9 @@ static void refresh_host_display_cadence(int force_log, int force_probe) {
 static uint32_t g_video_timing_generation_seen = 0;
 
 static double guest_video_standard_hz(void) {
-    return psx_video_timing_is_pal() ? PSX_PAL_FRAME_HZ : 1000.0 / PSX_FRAME_PERIOD_MS;
+    if (psx_video_timing_is_pal()) return PSX_PAL_FRAME_HZ;
+    /* The interlaced period is half a scanline shorter. */
+    return 1000.0 / PSX_FRAME_PERIOD_MS * PSX_VBLANK_CYCLES_NTSC / g_psx_vblank_cycles;
 }
 
 static void sync_guest_cadence_to_video_standard(void) {
@@ -4145,9 +4248,7 @@ static void sync_guest_cadence_to_video_standard(void) {
     g_video_timing_generation_seen = gen;
     if (g_mod_native_vblank_rate)
         return;
-    const double period_ms = psx_video_timing_is_pal()
-        ? 1000.0 / PSX_PAL_FRAME_HZ
-        : PSX_FRAME_PERIOD_MS;
+    const double period_ms = 1000.0 / guest_video_standard_hz();
     if (period_ms == g_guest_frame_period_ms)
         return;
     g_guest_frame_period_ms = period_ms;
@@ -8927,6 +9028,29 @@ static void apply_input_override_port2(int override_word) {
     }
 }
 
+/* The same for the multitap seats ("port":3..8), on builds that have them.
+ * The game sees them only while its multitap is enabled. */
+static void apply_input_override_tap(const int words[PSX_MAX_PLAYERS]) {
+    static bool s_was_driven[PSX_MAX_PLAYERS];
+    if (replay_session_owns_p1()) return;
+    for (int slot = 2; slot < PSX_MAX_PLAYERS; slot++) {
+        if (words[slot] < 0) {
+            if (s_was_driven[slot]) sio_set_pad_state_slot(slot, 0xFFFFu);
+            s_was_driven[slot] = false;
+            continue;
+        }
+        s_was_driven[slot] = true;
+        const int debug_connected = inject_pad_connected_override(slot);
+        if (debug_connected >= 0) {
+            sio_set_pad_connected(slot, debug_connected);
+        } else if (!sio_get_pad_connected(slot)) {
+            sio_set_pad_connected(slot, 1);
+            sio_set_pad_analog(slot, 0, 0x80, 0x80, 0x80, 0x80);
+        }
+        sio_set_pad_state_slot(slot, (uint16_t)words[slot]);
+    }
+}
+
 static void sample_mouse_ports(void);
 static bool mouse_seat_configured(void);
 static void sample_guncon_ports(void);
@@ -9981,7 +10105,7 @@ static void sample_guncon_ports(void) {
         int ww = 0, wh = 0;
         SDL_GetWindowSize(sdl_window, &ww, &wh);
         int rx = 0, ry = 0, rw = 0, rh = 0;
-        guncon_letterbox(ww, wh, g_video_aspect_num, g_video_aspect_den,
+        guncon_letterbox(ww, wh, g_output.num, g_output.den,
                          &rx, &ry, &rw, &rh);
         if (rw > 0 && rh > 0 && !no_light) {
             uint32_t x1 = 0, x2 = 0, y1 = 0, y2 = 0, hr1 = 0, hr2 = 0;
@@ -10534,6 +10658,13 @@ static bool drain_host_events() {
                 continue;
             }
 #endif
+            if (!key_repeat && host_hotkey_input_focused() &&
+                !psx_host_ui_capture_active() && gpu_hd_textures_replacements_enabled() &&
+                host_keymap_match_event(HOST_KEYMAP_HD_TEXTURE_PREVIEW, (int)key,
+                                        (int)scancode, (int)mod)) {
+                gpu_hd_textures_toggle_preview();
+                continue;
+            }
             if (!key_repeat && host_hotkey_input_focused() &&
                 host_keymap_match_event(HOST_KEYMAP_ANALOG_MODE, key, scancode, mod)) {
                 toggle_live_pad_mode(0);
@@ -11277,6 +11408,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     const bool capture_input_only = psx_capture_requested();
     int override = 0xFFFF;
     int override_p2 = 0xFFFF;
+    int override_tap[PSX_MAX_PLAYERS];
+    for (int slot = 0; slot < PSX_MAX_PLAYERS; slot++)
+        override_tap[slot] = capture_input_only ? -1 : debug_server_get_input_override_tap(slot);
     if (capture_input_only) {
         psx_capture_input(&override, &override_p2);
         if (override_p2 < 0) override_p2 = 0xFFFF;
@@ -11540,6 +11674,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             else
                 sample_pad_into_sio(override);
             apply_input_override_port2(override_p2);
+            apply_input_override_tap(override_tap);
             env_pad_hold_apply();
         }
         if (!psx_selfcheck_input_locked()) {
@@ -11929,6 +12064,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             }
             sample_pad_into_sio(override);
             apply_input_override_port2(override_p2);
+            apply_input_override_tap(override_tap);
             env_pad_hold_apply();
             latency_ring_restamp_input();
 #if PSX_HAS_DIAGNOSTIC_RINGS
@@ -11999,7 +12135,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     bool pin_43    = false;  /* pillarbox this present (FMV, or a native-wide
                                 game frame that could not present wide) */
     bool depth24_frame = false;
-    bool trimmed_43 = false;
+    bool trimmed_picture = false;
     bool local_viewport_crop_applied = false;
     bool game_view_applied = false;
     uint32_t gv_x = 0, gv_y = 0, gv_w = 0, gv_h = 0;
@@ -12047,14 +12183,14 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         s_force_present_after_load = false;
         // Trim only the final scanout. Leave the VRAM source intact for
         // effects that sample it, including transitions and feedback.
-        if (g_vertical_trim_43 && !di.depth24 && di.height == 240 &&
-            g_video_aspect_num * 3 == g_video_aspect_den * 4 &&
-            !g_ws_adaptive_view && !psx_netplay_active() &&
+        if (g_vertical_trim && !di.depth24 && di.height == 240 &&
+            (g_trim_in_widescreen || (!g_ws_adaptive_view && !wider(g_output, g_picture))) &&
+            !psx_netplay_active() &&
             fntrace_is_game_started() && !mdec_recently_active(2)) {
-            di.display_y += g_vertical_trim_43;
-            di.height -= 2 * g_vertical_trim_43;
+            di.display_y += g_vertical_trim;
+            di.height -= 2 * g_vertical_trim;
             di.screen_height = di.height;
-            trimmed_43 = true;
+            trimmed_picture = true;
         }
         w = di.width; h = di.height;
         present_h = psx_display_present_height(
@@ -12447,17 +12583,17 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
      * the widescreen stretch — pillarbox them at native 4:3 instead. Same for
      * native-wide game frames that could not present wide (pin_43): canonical
      * content is never stretched across the wide window. */
-    int dst_w = pin_43 ? 640 * tex_scale : g_logical_w;
+    int dst_w = pin_43 ? 480 * g_picture.num * tex_scale / g_picture.den : g_logical_w;
     int dst_h = 480 * tex_scale;
     SDL_Rect dst = { (g_logical_w - dst_w) / 2, 0, dst_w, dst_h };
-    if (pin_43 && fixed_frame_reveal > 0 && g_logical_w * 3 > dst_h * 4) {
+    if (pin_43 && fixed_frame_reveal > 0 && wider(g_output, g_picture)) {
         /* Fixed frame: the rect a closed shutter leaves on the wide rect. */
         const WsRect r = ws_shutter_closed_rect(WsRect{0, 0, g_logical_w, dst_h},
                                                 fixed_frame_reveal, fixed_frame_total);
         dst = { r.x, r.y, r.w, r.h };
     }
     /* Match GL: short display bands letterbox inside the 4:3 rect. */
-    if (!trimmed_43 && pin_43 && present_h > 0 && present_h < 240) {
+    if (!trimmed_picture && pin_43 && present_h > 0 && present_h < 240) {
         int content_h = (dst_h * (int)present_h) / 240;
         if (content_h < 1) content_h = 1;
         dst.y = (dst_h - content_h) / 2;
@@ -12959,7 +13095,7 @@ static int debug_toggle_key(int key, char *out, int cap) {
         std::snprintf(msg, sizeof msg, "Dynamic resolution: %s", g_dynres.active ? "on" : "off");
         break;
     case SDLK_3: {
-        const bool wide = g_video_aspect_num * 3 != g_video_aspect_den * 4;
+        const bool wide = wider(g_output, g_picture);
         if (!wide) psx_ws_set_native_wide(1);
         const int ok = wide ? psx_debug_display_aspect(4, 3, 0) : psx_debug_display_aspect(16, 9, 0);
         std::snprintf(msg, sizeof msg, "Widescreen: %s%s", wide ? "off (4:3)" : "16:9 native-wide (engine only)",
@@ -19091,6 +19227,12 @@ namespace {
         gi->locked_pad_mode = locked_pad_mode_i;
         gi->lock_device = ctrl_lock_device_b ? 1 : 0;
         gi->aspect_mask = 0;
+#if defined(RECOMP_LAUNCHER_HAS_BASE_ASPECT) && !defined(PSX_SPEEDRUN)
+        static const char* const ratios[] = {"4:3", "10:7", "8:7", nullptr};
+        gi->base_aspect_presets = ratios;
+        gi->valid_base_aspect = valid_base_aspect;
+        gi->base_aspect_hint = "Enter W:H from 1:2 to 4:1, with up to four digits per number.";
+#endif
         const PSXModNetplayProfile *view_profile = psx_mod_netplay_profile();
         if (view_profile && view_profile->loading_plugin_id)
             gi->netplay_mode_changed = [](int active) {
@@ -19587,147 +19729,208 @@ std::atomic<int> g_ovl_restart_cold{0};
 /* Disc a change before game entry asked the restart to boot (1-based; 0 =
  * none). See psx_disc_tray_set_boot_hook. */
 std::atomic<int> g_ovl_boot_disc{0};
-/* The look rows. Each is one mod feature or option, or one runtime [video]
- * setting; every change is saved (mods/state.toml, settings.toml) as the
- * launcher would save it. A row answers its posted value until the session
- * ends, so a change that waits for the restart does not jump back. */
-struct OvlLookRow { const char* p; const char* f; const char* o; const char* const* values; int n; };
-const char* const kOvlIres[] = {"1x", "2x", "3x", "4x", "5x", "6x", "8x"};
-const char* const kOvlOnOff[] = {"off", "on"};
-const char* const kOvlSmooth[] = {"default", "smooth", "sharp"};
-const char* const kOvlTexture[] = {"default", "nearest", "bilinear", "xbr"};
-const char* const kOvlPgxp = "psx.enhancement.pgxp";
-const char* const kOvlCrt = "psx.enhancement.crt-filter";
-const char* const kOvlImage = "psx.enhancement.image-filtering";
-const char* const kOvlIresPkg = "psx.enhancement.internal-resolution";
-const OvlLookRow* ovl_look_row(int setting) {
-    static const OvlLookRow rows[] = {
-        {kOvlIresPkg, "internal-resolution", "resolution", kOvlIres, 7},
-        {kOvlPgxp, "pgxp", nullptr, nullptr, 2},
-        {kOvlCrt, "crt-filter", nullptr, nullptr, 2},
-        {nullptr, nullptr, nullptr, nullptr, 3},  /* antialiasing: runtime */
-        {kOvlCrt, "crt-filter", "scanlines", kOvlOnOff, 2},
-        {kOvlImage, "image-filtering", "smoothing", kOvlSmooth, 3},
-        {kOvlImage, "image-filtering", "texture_filtering", kOvlTexture, 4},
-    };
-    if (setting < PSX_MENU_SESSION_INTERNAL_RESOLUTION || setting > PSX_MENU_SESSION_TEXTURE_FILTERING)
-        return nullptr;
-    return &rows[setting - PSX_MENU_SESSION_INTERNAL_RESOLUTION];
+/* The look rows (psx_menu_host.h). Each edits the player setting the
+ * launcher shows for it (menu_look_choices.h) and every change is saved to
+ * settings.toml as the launcher saves it, so the launcher shows what was
+ * picked in the game. The internal resolution, antialiasing and dithering
+ * apply live; the rest wait for the quick restart. The provider may call
+ * from its draw thread, so a row answers from what was read at session
+ * start and what it posted since; the main thread applies and saves. */
+struct OvlLookState {
+    std::string saved, shown;  /* settings.toml value ("" unset); value in effect */
+    int legacy_posted = -1;    /* fixed-list choice posted this session */
+};
+std::mutex g_look_mu;
+OvlLookState g_look[PSX_MENU_SESSION_DITHERING + 1];
+bool g_look_ready = false;
+psx_menu_look::Edits g_look_pending;
+std::atomic<int> g_ovl_sess_aa{-1}, g_ovl_sess_dither{-1};
+const char* const kOvlAaIds[] = {"off", "fxaa", "fxaa_hq"};          /* g_video_post_aa */
+const char* const kOvlDitherIds[] = {"off", "on", "fine"};           /* g_video_dithering */
+int ovl_look_id_index(const char* const* ids, const std::string& v) {
+    for (int i = 0; i < 3; ++i)
+        if (v == ids[i]) return i;
+    return -1;
 }
-// Catalog shape is fixed for a session. Publish capabilities on the main
-// thread rather than traversing mutable mod state from the provider thread.
-std::atomic<bool> g_ovl_look_available[PSX_MENU_SESSION_DITHERING + 1];
-void ovl_look_catalog_snapshot(void) {
-    for (auto& available : g_ovl_look_available) available = false;
-#if defined(RECOMP_LAUNCHER)
-    const auto* mods = PSXRecompV4::mod_runtime_launcher_provider();
-    if (!mods || !mods->feature_count || !mods->feature_get) return;
-    for (int setting=PSX_MENU_SESSION_INTERNAL_RESOLUTION;
-         setting<=PSX_MENU_SESSION_TEXTURE_FILTERING; ++setting) {
-        const OvlLookRow* row=ovl_look_row(setting);
-        if (!row || !row->p) continue;
-        for (int i=0; i<mods->feature_count(mods->ctx); ++i) {
-            RecompLauncherCModFeature feature{};
-            if (!mods->feature_get(mods->ctx,i,&feature) ||
-                !feature.package_id || !feature.id ||
-                std::strcmp(feature.package_id,row->p) || std::strcmp(feature.id,row->f)) continue;
-            if (!row->o) { g_ovl_look_available[setting]=true; break; }
-            if (!mods->feature_option_get) break;
-            for (int j=0; j<feature.option_count; ++j) {
-                RecompLauncherCModOption option{};
-                if (mods->feature_option_get(mods->ctx,row->p,row->f,j,&option) &&
-                    option.id && !std::strcmp(option.id,row->o)) {
-                    g_ovl_look_available[setting]=true;
-                    break;
-                }
-            }
-            break;
+/* A look row needs settings.toml (a launcher build). Antialiasing and
+ * dithering also apply without it, for the session. */
+bool ovl_look_saves(void) { return !g_overlay_settings_path.empty(); }
+bool ovl_look_available(int setting) {
+    return ovl_look_saves() || setting == PSX_MENU_SESSION_ANTIALIASING ||
+           setting == PSX_MENU_SESSION_DITHERING;
+}
+/* Main thread, at each session start: read the rows' values. */
+void ovl_look_posted_reset(void) {
+    PSXRecompV4::UserSettings us;
+    bool have = false;
+    if (ovl_look_saves()) {
+        try {
+            us = PSXRecompV4::load_user_settings(g_overlay_settings_path);
+            have = !us.parse_error;
+        } catch (...) {
         }
     }
-#endif  /* no launcher: no mod catalog, so no mod-owned row is offered */
-}
-bool ovl_look_catalog_available(int setting) {
-    const OvlLookRow* row=ovl_look_row(setting);
-    return !row || !row->p || g_ovl_look_available[setting].load();
-}
-std::atomic<int> g_ovl_look_posted[PSX_MENU_SESSION_DITHERING + 1];
-std::atomic<bool> g_ovl_look_posted_init{false};
-void ovl_look_posted_reset(void) {
-    ovl_look_catalog_snapshot();
-    for (auto& v : g_ovl_look_posted) v = -1;
-    g_ovl_look_posted_init = true;
-}
-std::atomic<int> g_ovl_sess_aa{-1}, g_ovl_sess_dither{-1};
-int ovl_look_get(int setting, int* out) {
-    if (!g_ovl_look_posted_init || !ovl_look_catalog_available(setting)) return 0;
-    const int posted = g_ovl_look_posted[setting].load();
-    if (posted >= 0) { *out = posted; return 1; }
-    switch (setting) {
-    case PSX_MENU_SESSION_ANTIALIASING: *out = g_video_post_aa; return 1;
-    case PSX_MENU_SESSION_DITHERING: *out = gl_renderer_dithering(); return 1;
+    std::lock_guard<std::mutex> lk(g_look_mu);
+    for (int setting = 0; setting <= PSX_MENU_SESSION_DITHERING; ++setting) {
+        OvlLookState& st = g_look[setting];
+        st = OvlLookState{};
+        const char* id = psx_menu_look::setting_id(setting);
+        const auto* spec = psx_menu_look::spec(setting);
+        if (!id || !spec) continue;
+        if (have) {
+            const auto it = us.extra_player_settings.find(id);
+            if (it != us.extra_player_settings.end() && PSXRecompV4::player_setting_valid(*spec, it->second))
+                st.saved = it->second;
+        }
+        st.shown = st.saved;
+#if defined(RECOMP_LAUNCHER)
+        /* Unsaved: what the launcher shows (the title's value). */
+        if (st.shown.empty()) {
+            const auto it = s_player_setting_values.find(id);
+            if (it != s_player_setting_values.end()) st.shown = it->second;
+        }
+#endif
     }
-    const OvlLookRow* row = ovl_look_row(setting);
-    if (!row) return 0;
-    if (!row->o) { *out = psx_mod_feature_selected(row->p, row->f); return 1; }
-    /* A feature that is off shows its first choice (1x, Off, Game default). */
-    if (!psx_mod_feature_selected(row->p, row->f)) { *out = 0; return 1; }
-    char value[64];
-    if (!psx_mod_option_value(row->p, row->f, row->o, value, sizeof value)) { *out = 0; return 1; }
-    for (int i = 0; i < row->n; ++i)
-        if (!std::strcmp(value, row->values[i])) { *out = i; return 1; }
-    *out = 0;
+    g_look_ready = true;
+}
+/* The session's own value of a row that applies live ("" for the rest). */
+std::string ovl_look_live(int setting) {
+    switch (setting) {
+    case PSX_MENU_SESSION_INTERNAL_RESOLUTION: {
+        PsxHostVideoSettings v{};
+        mh_video_get(&v);
+        const char* id = psx_ir_id_for(v.internal_resolution);
+        return id ? id : "";
+    }
+    case PSX_MENU_SESSION_ANTIALIASING:
+        return kOvlAaIds[std::max(0, std::min(2, g_video_post_aa))];
+    case PSX_MENU_SESSION_DITHERING:
+        return kOvlDitherIds[std::max(0, std::min(2, gl_renderer_dithering()))];
+    }
+    return "";
+}
+int ovl_look_get(int setting, bool launcher, int* out) {
+    if (!psx_menu_look::is_row(setting) || !ovl_look_available(setting)) return 0;
+    const std::string live = ovl_look_live(setting);  /* before g_look_mu: takes g_ovl_mu */
+    std::lock_guard<std::mutex> lk(g_look_mu);
+    if (!g_look_ready) return 0;
+    const OvlLookState& st = g_look[setting];
+    int index;
+    if (launcher) {
+        index = psx_menu_look::choice_index(setting, st.shown.empty() ? live : st.shown);
+    } else if (st.legacy_posted >= 0) {
+        index = st.legacy_posted;
+    } else {
+        index = psx_menu_look::legacy_index(setting, st.saved, live.empty() ? st.shown : live);
+    }
+    *out = index < 0 ? 0 : index;
     return 1;
 }
-int ovl_look_set(int setting, int value) {
-    if (!g_ovl_look_posted_init || !ovl_look_catalog_available(setting)) return 0;
-    int rc = 1;
-    switch (setting) {
-    case PSX_MENU_SESSION_ANTIALIASING:
-        if (value < 0 || value > 2) return 0;
-        g_ovl_sess_aa = value;
-        break;
-    case PSX_MENU_SESSION_DITHERING:
-        if (value < 0 || value > 2) return 0;
-        g_ovl_sess_dither = value;
-        break;
-    default: {
-        const OvlLookRow* row = ovl_look_row(setting);
-        if (!row || value < 0 || value >= row->n) return 0;
-        if (!row->o) {
-            /* A feature switch runs from the next session. */
-            if (!mh_mod_set(row->p, row->f, nullptr, value ? "true" : "false") &&
-                psx_netplay_active())
-                return 0;
-            rc = (value != 0) == (psx_mod_feature_active(row->p, row->f) != 0)
-                     ? 1 : PSX_MENU_SESSION_AT_RESTART;
-            break;
-        }
-        /* An option of a feature that is off turns the feature on too (which
-         * waits for the restart), except Off/1x/Game default, which leaves it. */
-        const bool active = psx_mod_feature_active(row->p, row->f) != 0;
-        if (!psx_mod_feature_selected(row->p, row->f)) {
-            if (value == 0) break;
-            if (psx_netplay_active()) return 0;
-            (void)mh_mod_set(row->p, row->f, nullptr, "true");
-        }
-        const int live = mh_mod_set(row->p, row->f, row->o, row->values[value]);
-        if (!live && psx_netplay_active()) return 0;
-        rc = live && active ? 1 : PSX_MENU_SESSION_AT_RESTART;
-        break;
+int ovl_look_set(int setting, bool launcher, int value) {
+    if (!psx_menu_look::is_row(setting) || !ovl_look_available(setting)) return 0;
+    const bool live_row = setting == PSX_MENU_SESSION_ANTIALIASING || setting == PSX_MENU_SESSION_DITHERING;
+    /* Online only this player's presentation changes. */
+    if (!live_row && psx_netplay_active()) return 0;
+    std::string current;
+    {
+        std::lock_guard<std::mutex> lk(g_look_mu);
+        if (!g_look_ready) return 0;
+        current = g_look[setting].shown;
     }
+    psx_menu_look::Edits edits;
+    if (!(launcher ? psx_menu_look::launcher_edits(setting, value, edits)
+                   : psx_menu_look::legacy_edits(setting, value, current, edits)))
+        return 0;
+    const std::string v = psx_menu_look::value_after(edits);
+    int rc = PSX_MENU_SESSION_AT_RESTART;
+    if (setting == PSX_MENU_SESSION_ANTIALIASING) {
+        g_ovl_sess_aa = ovl_look_id_index(kOvlAaIds, v);
+        rc = 1;
+    } else if (setting == PSX_MENU_SESSION_DITHERING) {
+        g_ovl_sess_dither = ovl_look_id_index(kOvlDitherIds, v);
+        rc = 1;
+    } else if (setting == PSX_MENU_SESSION_INTERNAL_RESOLUTION) {
+        /* Live, through the menu's video path; Game default is the title's
+         * own resolution. A backend that cannot change it live waits. */
+        int ir = PSX_IR_UNSET;
+        if (v == "default") ir = g_title_resolution.internal_resolution;
+        else (void)psx_ir_parse(v.c_str(), &ir);
+        if (ir != PSX_IR_UNSET) {
+            PsxHostVideoSettings next{};
+            mh_video_get(&next);
+            next.internal_resolution = ir;
+            const unsigned bits = mh_video_apply(&next);
+            rc = bits & (PSX_VIDEO_RESTART_RESOLUTION | PSX_MENU_RESTART_AFTER_MATCH)
+                     ? PSX_MENU_SESSION_AT_RESTART : 1;
+        }
     }
-    g_ovl_look_posted[setting] = value;
+    std::lock_guard<std::mutex> lk(g_look_mu);
+    OvlLookState& st = g_look[setting];
+    st.saved = st.shown = v;
+    if (!launcher) st.legacy_posted = value;
+    if (ovl_look_saves()) g_look_pending.insert(g_look_pending.end(), edits.begin(), edits.end());
     return rc;
 }
-/* Main thread: the runtime [video] rows, applied live for this session (the
- * title's config.toml [video] keeps the default; settings.toml has no player
- * key for them). */
+/* Main thread: the live rows for this session. */
 void ovl_look_service(void) {
     const int aa = g_ovl_sess_aa.exchange(-1);
     const int dither = g_ovl_sess_dither.exchange(-1);
-    if (aa < 0 && dither < 0) return;
     if (aa >= 0) { g_video_post_aa = aa; (void)gl_renderer_set_post_aa(aa); }
     if (dither >= 0) { g_video_dithering = dither; gl_renderer_set_dithering(dither); }
+}
+/* Main thread: save the rows' changes to settings.toml, after the menu's
+ * video change (whose save also writes the resolution) so the row's own
+ * choice is what stays, and show them on the launcher's Settings pages. */
+void ovl_look_save(void) {
+    psx_menu_look::Edits edits;
+    {
+        std::lock_guard<std::mutex> lk(g_look_mu);
+        edits.swap(g_look_pending);
+    }
+    if (edits.empty() || g_overlay_settings_path.empty()) return;
+    try {
+        PSXRecompV4::UserSettings us = PSXRecompV4::load_user_settings(g_overlay_settings_path);
+        if (us.parse_error) return;  /* never write over a file the player must fix */
+        for (const auto& e : edits) {
+            if (e.erase) us.extra_player_settings.erase(e.key);
+            else us.extra_player_settings[e.key] = e.value;
+        }
+        if (!PSXRecompV4::save_user_settings(g_overlay_settings_path, us)) return;
+    } catch (...) {
+        return;
+    }
+#if defined(RECOMP_LAUNCHER)
+    for (const auto& e : edits) {
+        if (!e.erase) s_player_setting_values[e.key] = e.value;
+        else if (e.key == "video.dynamic_resolution")
+            s_player_setting_values[e.key] =
+                s_player_setting_values["video.internal_resolution"] == "auto" ? "true" : "false";
+    }
+#endif
+}
+/* Main thread: the menu's volume is kept like the launcher's. */
+void ovl_save_volume(int volume) {
+    if (g_overlay_settings_path.empty()) return;
+    try {
+        PSXRecompV4::UserSettings us = PSXRecompV4::load_user_settings(g_overlay_settings_path);
+        if (us.parse_error) return;
+        us.volume = volume;
+        us.has_volume = true;
+        (void)PSXRecompV4::save_user_settings(g_overlay_settings_path, us);
+    } catch (...) {
+    }
+}
+/* A session setting with PSX_MENU_SESSION_LAUNCHER_CHOICES: the row, and
+ * whether its value indexes the launcher's choices; 0 when the bit is set
+ * on anything but a look row. */
+int ovl_session_setting(int setting, bool* launcher) {
+    *launcher = (setting & PSX_MENU_SESSION_LAUNCHER_CHOICES) != 0;
+    setting &= ~PSX_MENU_SESSION_LAUNCHER_CHOICES;
+    return *launcher && !psx_menu_look::is_row(setting) ? 0 : setting;
+}
+const char* mh_session_choice(int setting, int index) {
+    bool launcher;
+    return psx_menu_look::choice_label(ovl_session_setting(setting, &launcher), index);
 }
 
 int ovl_window_scale_now(void) {
@@ -19736,26 +19939,30 @@ int ovl_window_scale_now(void) {
     return std::max(1, std::min(4, (w + 160) / 320));
 }
 int mh_session_enabled(int setting) {
-    if (!ovl_look_catalog_available(setting)) return 0;
+    bool launcher;
+    setting = ovl_session_setting(setting, &launcher);
+    if (psx_menu_look::is_row(setting) && !ovl_look_available(setting)) return 0;
     switch (setting) {
     case PSX_MENU_SESSION_WINDOW_SCALE: return sdl_window && s_window_fullscreen.mode == 0;
     case PSX_MENU_SESSION_VOLUME: return 1;
     case PSX_MENU_SESSION_CONTROLLER_PORT: return controller_port_swap_available() ? 1 : 0;
     case PSX_MENU_SESSION_REINSERT_DISC: return !psx_netplay_active() && cdrom_has_disc();
     case PSX_MENU_SESSION_RESTART_GAME:
-    case PSX_MENU_SESSION_PGXP:
-    case PSX_MENU_SESSION_CRT_FILTER: return !psx_netplay_active();
     case PSX_MENU_SESSION_INTERNAL_RESOLUTION:
-    case PSX_MENU_SESSION_ANTIALIASING:
+    case PSX_MENU_SESSION_PGXP:
+    case PSX_MENU_SESSION_CRT_FILTER:
     case PSX_MENU_SESSION_SCANLINES:
     case PSX_MENU_SESSION_SMOOTHING:
-    case PSX_MENU_SESSION_TEXTURE_FILTERING:
+    case PSX_MENU_SESSION_TEXTURE_FILTERING: return !psx_netplay_active();
+    case PSX_MENU_SESSION_ANTIALIASING:
     case PSX_MENU_SESSION_DITHERING: return 1;
     }
     return 0;
 }
 int mh_session_get(int setting, int* out) {
     if (!out) return 0;
+    bool launcher;
+    setting = ovl_session_setting(setting, &launcher);
     switch (setting) {
     case PSX_MENU_SESSION_WINDOW_SCALE: {
         const int posted = g_ovl_sess_scale.load();
@@ -19773,12 +19980,12 @@ int mh_session_get(int setting, int* out) {
         return 1;
     }
     }
-    if (setting >= PSX_MENU_SESSION_INTERNAL_RESOLUTION && setting <= PSX_MENU_SESSION_DITHERING)
-        return ovl_look_get(setting, out);
-    return 0;
+    return ovl_look_get(setting, launcher, out);
 }
 int mh_session_set(int setting, int value) {
     if (!mh_session_enabled(setting)) return 0;
+    bool launcher;
+    setting = ovl_session_setting(setting, &launcher);
     switch (setting) {
     case PSX_MENU_SESSION_WINDOW_SCALE:
         if (value < 1 || value > 4) return 0;
@@ -19801,24 +20008,26 @@ int mh_session_set(int setting, int value) {
         g_ovl_restart_cold = 1;
         return 1;
     }
-    if (setting >= PSX_MENU_SESSION_INTERNAL_RESOLUTION && setting <= PSX_MENU_SESSION_DITHERING)
-        return ovl_look_set(setting, value);
-    return 0;
+    return ovl_look_set(setting, launcher, value);
 }
 /* Main thread: apply what the menu posted. The launcher reads the window
  * width and volume back when the session returns to it, so they are kept the
- * way a launcher change is; the port swap is host state, as with Ctrl+F6. */
+ * way a launcher change is (the volume in settings.toml too, for a session
+ * without the launcher); the port swap is host state, as with Ctrl+F6. */
 void ovl_session_service(void) {
     if (const int scale = g_ovl_sess_scale.exchange(0)) {
         if (sdl_window && s_window_fullscreen.mode == 0) {
             const int w = scale * 320;
             SDL_SetWindowSize(sdl_window, w,
-                              w * g_video_aspect_den / std::max(1, g_video_aspect_num));
+                              w * g_output.den / g_output.num);
             g_video_win_w = w;
         }
     }
     const int volume = g_ovl_sess_volume.exchange(-1);
-    if (volume >= 0) host_volume_set(volume);
+    if (volume >= 0) {
+        host_volume_set(volume);
+        ovl_save_volume(volume);
+    }
     const int port = g_ovl_sess_port.exchange(-1);
     if (port >= 0 && (port != 0) != g_controller_ports_swapped) controller_port_swap_toggle();
     if (g_ovl_sess_reinsert.exchange(0)) {
@@ -19872,6 +20081,7 @@ PsxMenuHost g_menu_host = {
     0,
     mh_state_slot_count, mh_state_available, mh_state_info, mh_state_thumb, mh_state_save, mh_state_load,
     mh_session_get, mh_session_set, mh_session_enabled,
+    mh_session_choice,
 };
 
 int ovl_sink(const void* ev, void*) { return g_ovl && g_ovl->event ? g_ovl->event(g_ovl->ctx, ev) : 0; }
@@ -20015,6 +20225,7 @@ static void host_pause_service(void) {
         mods.swap(g_ovl_mod_posts);
     }
     if (have_video) (void)psx_video_apply_live(&video);
+    ovl_look_save();
 #if defined(RECOMP_LAUNCHER)
     if (have_ls) {
         const auto settings_path = exe_dir_from_argv(g_ovl_argv0.c_str()) / "settings.toml";
@@ -20123,6 +20334,7 @@ static void host_pause_service(void) {
     mh_refresh_snapshot();
     if (const int code = g_ovl_exit.exchange(0)) {
         const int how = code - 1;
+        ovl_look_save();  /* a row changed just before leaving is kept */
         if (how == PSX_MENU_EXIT_TO_FRONTEND) {
             /* The menu does not come along into the next session: close it
              * and drop its pause, or the match would start paused. */
@@ -20225,7 +20437,7 @@ static int runtime_menu_setting_set(void*, int setting, int value) {
     case PSX_MENU_SETTING_WINDOW_SCALE: {
         if (!sdl_window || s_window_fullscreen.mode != 0 || value < 1 || value > 4) return 0;
         const int w = value * 320;
-        SDL_SetWindowSize(sdl_window, w, w * g_video_aspect_den / std::max(1, g_video_aspect_num));
+        SDL_SetWindowSize(sdl_window, w, w * g_output.den / g_output.num);
         g_video_win_w = w;
         return 1;
     }
@@ -21584,6 +21796,7 @@ int main(int argc, char** argv) {
         settings_chose_fast_boot = us.has_fast_boot;
         settings_chose_bios_hle  = us.has_bios_hle;
         if (us.has_fullscreen)     g_fullscreen      = us.fullscreen;
+        select_base_aspect(us.base_aspect.c_str());
         if (us.has_aspect_ratio) {
             g_video_aspect_num = us.aspect_num;
             g_video_aspect_den = us.aspect_den;
@@ -22082,6 +22295,7 @@ int main(int argc, char** argv) {
 #ifdef SDL_HINT_WINDOWS_DPI_SCALING
     SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "0");
 #endif
+        psx_host_controller_hints();
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) == 0) {
             launcher_boot_timing_mark("host:after_sdl_init");
             recomp_launcher_set_preserve_sdl(1);
@@ -22268,6 +22482,9 @@ int main(int argc, char** argv) {
             std::snprintf(ls.netplay_player_name, sizeof(ls.netplay_player_name), "%s",
                           has_netplay_player_name ? netplay_player_name.c_str() : "");
             /* aspect_index: 0 = 4:3, 1 = 16:9, 2 = 21:9 (see RecompLauncherCSettings). */
+#if defined(RECOMP_LAUNCHER_HAS_BASE_ASPECT) && !defined(PSX_SPEEDRUN)
+            std::snprintf(ls.base_aspect, sizeof(ls.base_aspect), "%s", base_aspect_text().c_str());
+#endif
             ls.aspect_index   = (seed.aspect_num * 9 == seed.aspect_den * 21) ? 2 :
                                  (seed.aspect_num == 16 && seed.aspect_den == 9) ? 1 : 0;
 
@@ -22483,6 +22700,10 @@ int main(int argc, char** argv) {
                     default: seed.aspect_num = 4;  seed.aspect_den = 3; break;
                 }
                 seed.has_aspect_ratio = true;
+#if defined(RECOMP_LAUNCHER_HAS_BASE_ASPECT) && !defined(PSX_SPEEDRUN)
+                select_base_aspect(ls.base_aspect);
+                seed.base_aspect = base_aspect_text();
+#endif
                 {
                     const int n = std::min(PSX_MAX_PLAYERS, RECOMP_LAUNCHER_MAX_PLAYERS);
                     const int un = std::min(n, PSXRecompV4::UserSettings::kMaxControllerPlayers);
@@ -22728,6 +22949,9 @@ int main(int argc, char** argv) {
                 {
                     player_settings_merge(seed);
                     PSXRecompV4::UserSettings save = seed;
+                    if (cli_memcard_dir)
+                        keep_stored_card_paths(argv[0], save, PSXRecompV4::load_user_settings(
+                            exe_dir_from_argv(argv[0]) / "settings.toml"));
                     (void)PSXRecompV4::save_user_settings(
                         exe_dir_from_argv(argv[0]) / "settings.toml", save);
                 }
@@ -22889,6 +23113,9 @@ int main(int argc, char** argv) {
                 {
                     player_settings_merge(seed);
                     PSXRecompV4::UserSettings save = seed;
+                    if (cli_memcard_dir)
+                        keep_stored_card_paths(argv[0], save, PSXRecompV4::load_user_settings(
+                            exe_dir_from_argv(argv[0]) / "settings.toml"));
                     (void)PSXRecompV4::save_user_settings(
                         exe_dir_from_argv(argv[0]) / "settings.toml", save);
                 }
@@ -23000,6 +23227,7 @@ int main(int argc, char** argv) {
         g_mod_load_release_frames = -1;
         g_mod_disc_speed_divisor = -1;
         g_mod_disc_instant_rate = -1;
+        g_mod_loading_service = false;
         g_turbo_audio_sink_enabled = g_turbo_audio_sink_config_enabled;
         g_turbo_load_wall_multiplier = 0;
         g_turbo_load_release_frames = TURBO_LOADS_RELEASE_FRAMES;
@@ -23023,7 +23251,11 @@ int main(int argc, char** argv) {
         gpu_ws_set_local_view_only(
             netplay && PSXRecompV4::mod_runtime_netplay_view_active() ? 1 : 0);
         psx_mod_immediate_begin_session(netplay ? 1 : 0);
-        g_vertical_trim_43 = 0;
+        // Shared sessions keep the negotiated projection. A local setting
+        // must not change guest-visible culling independently on one peer.
+        g_picture = netplay ? kOriginalAspect : g_preferred_base;
+        g_vertical_trim = 0;
+        g_trim_in_widescreen = false;
         mod_runtime_activate_plugins();
 #ifdef PSX_SPEEDRUN
         if (!psx_mod_feature_active(PSX_RUN_ID, "recording") || netplay) {
@@ -23522,9 +23754,8 @@ session_reboot:
     /* Display aspect. Identity at the default 4:3. The present letterbox uses
      * this aspect; native-wide fills it with a genuinely wider frame (no
      * stretch), squash mode stretches the 4:3 frame into it. */
-    gl_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
-    vk_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
-    if (g_video_aspect_num * 3 != g_video_aspect_den * 4) {
+    apply_display_aspect();
+    if (wider(g_output, g_picture)) {
         /* Hold widescreen off through the BIOS boot (authentic 4:3 logos);
          * the per-frame present path engages it at game entry. */
         g_ws_engaged = false;
@@ -23820,6 +24051,7 @@ session_reboot:
         /* Store for post-BIOS application; boot always runs at 1x so the
          * BIOS disc-init sequence sees correct timing. */
         cdrom_set_game_speed(divisor);
+        cdrom_set_loading_mod_query(loading_mod_active);
         if (g_mod_disc_instant_rate > 0)
             cdrom_set_instant_rate(g_mod_disc_instant_rate);
         else if (instant_rate > 0)
@@ -23942,7 +24174,7 @@ session_reboot:
             return 1;
         }
         if (!netplay_cpu_auth_gpu()) g_video_scale = gr_scale();
-        gl_renderer_set_interpolation(0, 0, 0, 59.94, 0);
+        gl_renderer_set_interpolation(0, 0, 0, 1000.0 / PSX_FRAME_PERIOD_MS, 0);
         latency_ring_set_backend("opengl");
         latency_ring_set_present_mode(0);
         std::fprintf(stdout, "psxrecomp: hidden OpenGL headless enabled (backend=opengl hidden=1 audio=0 controllers=0)\n");
@@ -23955,24 +24187,7 @@ session_reboot:
      * antialiasing is on so the (super)sampled frame stays smooth when the
      * window is resized; nearest preserves crisp pixels otherwise. */
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, g_video_aa ? "1" : "0");
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    /* Prefer SDL's own HIDAPI driver over platform-native so Steam's virtual
-     * Xbox controller (injected by Steam Input / Remote Play) is enumerated
-     * as a game controller rather than a raw HID device. */
-    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
-    SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
-    /* SDL3 aliases the SDL2-era PS5 rumble hint to enhanced reports. Enabling
-     * it also preserves DualSense rumble on the explicit SDL2 fallback. */
-    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1",
-                            SDL_HINT_OVERRIDE);
-    /* ...but HIDAPI's Xbox sub-driver is OFF by default on Windows (Xbox pads are
-     * normally RAWINPUT/XInput there). With RAWINPUT disabled above, a PHYSICAL
-     * Xbox One/Series controller would be claimed by nobody -> not a GameController
-     * -> zero input (PS5 DualSense works regardless: its HIDAPI driver is on by
-     * default). Enable the HIDAPI Xbox driver so HIDAPI handles Xbox pads too. */
-    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "1");
-    /* Direct launches also need SDL's opt-in Steam Controller driver. */
-    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
+    psx_host_controller_hints();
     if (!SDL_WasInit(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER)) {
     /* Per-monitor DPI awareness, BEFORE any SDL_Init.
      *
@@ -24113,7 +24328,7 @@ session_reboot:
      * widescreen hack); the present path letterboxes to the same aspect, so
      * the image scales to fill the larger window with no further distortion. */
     int game_w = g_video_win_w, game_h = 0;
-    clamp_window_aspect(&game_w, &game_h, g_video_aspect_num, g_video_aspect_den);
+    clamp_window_aspect(&game_w, &game_h, g_output.num, g_output.den);
     if (psx_capture_requested()) {
         int cw = 0, ch = 0;
         psx_capture_size(&cw, &ch);
@@ -24274,7 +24489,7 @@ session_reboot:
                                       (double)g_frame_interpolation_fps,
                                       g_frame_period_ms > 0.0
                                           ? 1000.0 / g_frame_period_ms
-                                          : 59.94,
+                                          : 1000.0 / PSX_FRAME_PERIOD_MS,
                                       g_frame_interpolation_blend);
         gl_renderer_set_interpolation_source(g_frame_interpolation_source);
     }
@@ -24347,7 +24562,7 @@ session_reboot:
      * unchanged. Netplay CPU-auth: always 1× (sim has no hi-res mirror). */
     {
         const int tex_scale = netplay_cpu_auth_gpu() ? 1 : g_video_scale;
-        g_logical_w = 480 * g_video_aspect_num * tex_scale / g_video_aspect_den;
+        g_logical_w = 480 * g_output.num * tex_scale / g_output.den;
         SDL_RenderSetLogicalSize(sdl_renderer, g_logical_w, 480 * tex_scale);
     }
   }
@@ -25158,6 +25373,9 @@ soft_return_lobby:
                 title_pad_default(PSX_ASSIST_BIND_FAST_FORWARD));
         ls.assist_pad_bind[PSX_ASSIST_BIND_FAST_FORWARD_TOGGLE] =
             normalize_hotkey_pad_binding(g_hotkey_pad_fast_forward_toggle, 0);
+#if defined(RECOMP_LAUNCHER_HAS_BASE_ASPECT) && !defined(PSX_SPEEDRUN)
+        std::snprintf(ls.base_aspect, sizeof(ls.base_aspect), "%s", base_aspect_text().c_str());
+#endif
         ls.aspect_index = (g_video_aspect_num * 9 == g_video_aspect_den * 21) ? 2
             : (g_video_aspect_num == 16 && g_video_aspect_den == 9) ? 1 : 0;
         ls.language_index = 0;
@@ -25523,6 +25741,10 @@ soft_return_lobby:
                     default: us.aspect_num = 4;  us.aspect_den = 3; break;
                 }
                 us.has_aspect_ratio = true;
+#if defined(RECOMP_LAUNCHER_HAS_BASE_ASPECT) && !defined(PSX_SPEEDRUN)
+                select_base_aspect(ls.base_aspect);
+                us.base_aspect = base_aspect_text();
+#endif
                 if (ls.bios_path[0]) {
                     us.bios_path = ls.bios_path;
                     us.has_bios_path = true;

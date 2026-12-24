@@ -1,6 +1,6 @@
 # HD texture packs
 
-The **HD Texture Packs** mod loads compatible DuckStation PNG/JPEG/WebP images and can
+The **HD Texture Packs** mod loads compatible PNG/JPEG/WebP replacement images and can
 dump original textures encountered during gameplay. It is disabled by default.
 Use **OpenGL** to display replacements. Software and Vulkan can collect dumps
 but continue to display the original artwork. Tomba USA (`SCUS-94236`) is the
@@ -36,18 +36,25 @@ beside it. Keep editable packs outside `mods/bundled`, which builds regenerate.
 
 ## Compare replacements in place
 
-A game can opt into a temporary preview key on its runtime target. For
-example, after calling `psxrecomp_add_game_runtime`, add
+Give the preview a key in `config.ini`, beside the other shortcuts:
+
+```ini
+[KeyMap]
+HdTexturePreview = ]
+```
+
+With replacements enabled, press it once to see the original textures and
+again to restore the pack. It has no default key and no saved setting.
+
+Games can also set a physical key at build time. After calling `psxrecomp_add_game_runtime`, add
 
 ```cmake
 target_compile_definitions(psx-runtime PRIVATE
     PSX_HD_TEXTURE_TOGGLE_SCANCODE=SDL_SCANCODE_RIGHTBRACKET)
 ```
 
-With replacements enabled, press the physical key once to see the original
-textures and again to restore the pack. The focused game window handles
-unmodified presses only. The shortcut has no default binding, on-screen
-message or saved setting. It also works in Release builds.
+The focused game window handles unmodified presses of that key once,
+even when the same key is also bound in `config.ini`.
 
 The renderer keeps tracking uploads and collecting any requested dumps.
 The next textured draw uses the selected mode, including for cached images.
@@ -82,7 +89,7 @@ turns on mid-upload or a savestate restores a state mid-upload. Smooth motion
 generates frames with HD replacements too: in-between draws resolve the same
 replacements, never write native VRAM and never dump. Dynamic resolution is available.
 
-Capture defaults follow the referenced DuckStation policy: track uploads,
+Capture defaults follow the hashed-name format's usual policy: track uploads,
 union their used rectangles per palette, skip direct-color C16 textures, ignore
 results smaller than 16x16, and reduce palette ranges to used indices. Small
 sprites or parts can therefore be absent until you lower the thresholds.
@@ -96,6 +103,25 @@ directly at the YAML root, without an `Options:` section. `Aliases:` can map a
 canonical identity to a friendly PNG/JPEG/WebP filename relative to
 `replacements`; aliases do not alter the matching identity. See the format
 guide for the supported keys and their bounds.
+
+## Preload memory
+
+Enabling replacements starts a preload on pack load or reload so more
+textures are ready for their first draw. Up to four workers share a 512 MiB
+limit on pinned pixel buffers across both naming schemes. Repeated calls
+count existing pins. The separate on-demand cache still handles images
+that do not fit.
+
+With LZ4 enabled, each worker tries one standard block per full RGBA8
+image. The pack keeps the smaller allocation and falls back to RGBA if
+compression fails. While a compressed block could still fit, workers
+may decode many more images than they can keep. This can increase load
+time for packs that compress poorly.
+
+Worker scratch, metadata and active pixel views use additional CPU memory.
+A CPU lease expands a compressed image for its lifetime. A composition
+expands one source at a time on a cache miss. Reusing a resident GL texture
+avoids another expansion for upload. GPU storage and pack files are unchanged.
 
 ## Compatibility and diagnostics
 
@@ -117,9 +143,10 @@ Loading that slot restores it when the restored VRAM is exactly the VRAM it
 was saved with and the same pack is active (the sidecar carries a CRC of the
 whole native VRAM and the pack's identity, a hash of its replacement keys),
 so a HUD uploaded once per race keeps its replacement. Other loads (no
-sidecar, a different pack, DuckStation `texupload` names, rewind or netplay
+sidecar, a different pack, `texupload` names, rewind or netplay
 states) need fresh texture uploads from the game before upload-based
-replacements match again; page-based matching remains available. See [DuckStation texture format notes](DUCKSTATION_TEXTURE_FORMAT.md)
+replacements match again; page-based matching remains available. See the
+[hashed-name texture format notes](HASHED_TEXTURE_FORMAT.md)
 for the exact supported filenames, hashing, alpha behavior, and limitations.
 
 Development builds expose the [TCP `hd_textures` command](TCP_COMMANDS.md).

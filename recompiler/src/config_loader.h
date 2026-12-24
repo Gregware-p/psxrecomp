@@ -1738,6 +1738,7 @@ struct UserSettings {
     // Netplay Lobbies visit; Change Player Name updates it.
     bool has_netplay_player_name = false; std::string netplay_player_name;
     bool has_netplay_lobby_url = false; std::string netplay_lobby_url;
+    std::string base_aspect; // Shape of the original picture, separate from view expansion.
     bool has_aspect_ratio   = false; int  aspect_num     = 4; // display aspect W:H
                                      int  aspect_den     = 3; // (4:3 = native)
     // Preserved legacy field; no ordinary runtime consumer. No GUI checkbox
@@ -1786,20 +1787,20 @@ struct UserSettings {
     //                (PS1B-279; pN_mode does not apply)
     //   "<GUID>"   — an SDL game-controller GUID (SDL_JoystickGetGUIDString)
     // Modes (see PadMode): analog / digital. Hybrid is mod-only. Defaults: P1 keyboard,
-    // P2–P5 none. Deadzone default is 10% (3277/32767). TOML keys:
-    // pN_device / pN_mode / pN_deadzone (N=1..5). Legacy bare `deadzone`
+    // P2–P8 none. Deadzone default is 10% (3277/32767). TOML keys:
+    // pN_device / pN_mode / pN_deadzone (N=1..8). Legacy bare `deadzone`
     // still fills any slot that lacks pN_deadzone.
-    static constexpr int kMaxControllerPlayers = 5;
+    static constexpr int kMaxControllerPlayers = 8;
     bool        has_p_device[kMaxControllerPlayers] = {};
     std::string p_device[kMaxControllerPlayers] = {
-        "keyboard", "none", "none", "none", "none"};
+        "keyboard", "none", "none", "none", "none", "none", "none", "none"};
     bool has_p_mode[kMaxControllerPlayers] = {};
     int  p_mode[kMaxControllerPlayers] = {
-        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG,
-        PAD_MODE_ANALOG, PAD_MODE_ANALOG};
+        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG,
+        PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG, PAD_MODE_ANALOG};
     bool has_p_deadzone[kMaxControllerPlayers] = {};
     int  p_deadzone[kMaxControllerPlayers] = {
-        3277, 3277, 3277, 3277, 3277};  /* ~10% of 32767 */
+        3277, 3277, 3277, 3277, 3277, 3277, 3277, 3277};  /* ~10% of 32767 */
     // Legacy global deadzone (settings.toml `deadzone=`). Applied to slots
     // that do not have an explicit pN_deadzone. Default 10%.
     bool has_deadzone  = false; int  deadzone  = 3277;
